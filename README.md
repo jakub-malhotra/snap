@@ -1,5 +1,7 @@
 # SNAP
 
+**[Play Live → https://jakub-malhotra.github.io/snap/](https://jakub-malhotra.github.io/snap/)**
+
 A minimalist, **Zen-Brutalist 3D First-Person Shooter** built with **Vite, TypeScript, and Three.js** — with **zero external asset files**.
 
 > **Zero-Code AI Experiment:** I didn't write a single line of code in this repo (not even this readme). This project is a benchmark to test how far autonomous multi-agent orchestration (**Antigravity** in Planning + `/swarm` mode) can go on a complex 3D WebGL + Web Audio app from a single spec.
