@@ -12,6 +12,7 @@ A minimalist, **Zen-Brutalist 3D First-Person Shooter** built with **Vite, TypeS
 2. **Contract-First Planning:** Used Antigravity's **Orchestrator** in Planning mode to design the architecture and lock down a shared TypeScript interface (`src/engine/types.ts`) first.
 3. **Parallel Swarm Execution:** Dispatched 5 parallel `/swarm` workers across isolated modules (`core-engine`, `audio-replay`, `weapons-ai`, `modes`, `ui`), followed by an integration pass (`Engine.ts` and `main.ts`).
 4. **Automated Verification:** Verified with strict TypeScript checks, 27 Vitest unit tests (physics raycasts, 20-seed Killhouse connectivity, replay ring-buffer wrap-around), and a Playwright headless WebGL verification script.
+5. **AI-on-AI QA Audit & Polish:** Ran a separate AI agent to audit the source code and live build, then fed its severity-ranked bug report (recoil desync, ramp collision, enemy LOS, GC churn, Gauntlet balance) back into Antigravity to patch and re-verify.
 
 ## Game Modes
 
