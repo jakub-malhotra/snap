@@ -23,35 +23,39 @@ interface EnemyStats {
   damage: number;
   detectRange: number;
   preferredRange: number;
+  baseSpreadRad: number;
 }
 
 const ARCHETYPE_STATS: Record<EnemyArchetype, EnemyStats> = {
   sentinel: {
     hp: 100,
     moveSpeed: 0,
-    telegraphDuration: 0.56,
-    recoverDuration: 0.85,
-    damage: 32,
+    telegraphDuration: 0.82,
+    recoverDuration: 1.55,
+    damage: 20,
     detectRange: 52,
     preferredRange: 18,
+    baseSpreadRad: 0.032,
   },
   rusher: {
     hp: 85,
     moveSpeed: 6.0,
-    telegraphDuration: 0.90,
-    recoverDuration: 0.62,
-    damage: 18,
+    telegraphDuration: 1.15,
+    recoverDuration: 1.90,
+    damage: 12,
     detectRange: 64,
     preferredRange: 8.5,
+    baseSpreadRad: 0.050,
   },
   marksman: {
     hp: 90,
     moveSpeed: 2.1,
-    telegraphDuration: 1.08,
-    recoverDuration: 1.12,
-    damage: 24,
+    telegraphDuration: 1.38,
+    recoverDuration: 2.40,
+    damage: 16,
     detectRange: 75,
     preferredRange: 26,
+    baseSpreadRad: 0.026,
   },
 };
 
@@ -72,6 +76,7 @@ interface EnemyEntity {
   state: EnemyAIState;
   stateTimer: number;
   spawnGraceTimer: number;
+  shotsFiredAtTarget: number;
   telegraphDuration: number;
   telegraphAlpha: number;
   losLostTimer: number;
@@ -105,9 +110,11 @@ export interface EnemyUpdateContext {
   playerPos: Vec3Like;
   playerEye: Vec3Like;
   playerYaw: number;
+  playerSpeed?: number;
   playerSprinting?: boolean;
   playerSliding?: boolean;
   playerGrounded?: boolean;
+  maxConcurrentAttackers?: number;
   boxes: ColliderBox[];
   ramps: ColliderRamp[];
   raycastWorld: WorldRaycastFn;
@@ -129,7 +136,9 @@ const MUZZLE_LOCAL_Z = 0.64;
 const ENEMY_RADIUS = 0.36;
 const ENEMY_HEIGHT = 1.75;
 const ENEMY_GRAVITY = 21.0;
-const PLAYER_HIT_CAPSULE_RADIUS = 0.42;
+const PLAYER_HIT_CAPSULE_RADIUS = 0.36;
+const TELEGRAPH_STAGGER_SEC = 0.40;
+const MIN_TELEGRAPH_FLOOR_SEC = 0.70;
 
 export class EnemyManager {
   public readonly group: THREE.Group;
@@ -140,6 +149,7 @@ export class EnemyManager {
   private readonly enemies: EnemyEntity[] = [];
   private readonly enemyById = new Map<number, EnemyEntity>();
   private nextId = 1;
+  private telegraphStaggerTimer = 0;
 
   private savedLiveSnapshots: EnemySnapshot[] | null = null;
 
@@ -236,6 +246,7 @@ export class EnemyManager {
     this.enemies.length = 0;
     this.enemyById.clear();
     this.savedLiveSnapshots = null;
+    this.telegraphStaggerTimer = 0;
   }
 
   public spawn(point: EnemySpawnPoint): number {
@@ -407,6 +418,7 @@ export class EnemyManager {
       state: 'idle',
       stateTimer: 0,
       spawnGraceTimer: Math.max(0, point.spawnGraceSec ?? 0),
+      shotsFiredAtTarget: 0,
       telegraphDuration: stats.telegraphDuration,
       telegraphAlpha: 0,
       losLostTimer: 0,
@@ -639,9 +651,22 @@ export class EnemyManager {
   public update(dt: number, ctx: EnemyUpdateContext): void {
     const safeDt = Math.max(0, Math.min(0.1, dt));
     const wave = Math.max(1, ctx.waveNumber ?? 1);
-    // Wave scaling: early waves give generous telegraphing; higher waves tighten down to 0.50s floor
-    const telegraphScale = Math.max(0.45, 1 - (wave - 1) * 0.06);
+    // Gentle wave scaling: early waves give generous telegraphing; floor strictly at 0.70s
+    const telegraphScale = Math.max(0.5, 1 - (wave - 1) * 0.045);
     const speedScale = Math.min(1.28, 1 + (wave - 1) * 0.035);
+    const maxAttackers = Math.max(1, ctx.maxConcurrentAttackers ?? (wave <= 1 ? 1 : 2));
+
+    if (this.telegraphStaggerTimer > 0) {
+      this.telegraphStaggerTimer = Math.max(0, this.telegraphStaggerTimer - safeDt);
+    }
+
+    let activeAttackers = 0;
+    for (let i = 0; i < this.enemies.length; i++) {
+      const en = this.enemies[i];
+      if (en.alive && (en.state === 'telegraph' || en.state === 'fire')) {
+        activeAttackers++;
+      }
+    }
 
     const rightX = Math.cos(ctx.playerYaw);
     const rightZ = -Math.sin(ctx.playerYaw);
@@ -690,6 +715,7 @@ export class EnemyManager {
 
       if (e.state === 'idle') {
         e.telegraphAlpha = Math.max(0, e.telegraphAlpha - safeDt * 6);
+        e.shotsFiredAtTarget = 0;
         if (hasLos) {
           e.state = 'alert';
           e.stateTimer = 0;
@@ -750,12 +776,23 @@ export class EnemyManager {
           }
         }
 
-        const readyTime = e.archetype === 'sentinel' ? 0.24 : e.archetype === 'rusher' ? 0.30 : 0.36;
-        if (hasLos && e.spawnGraceTimer <= 0 && e.stateTimer >= readyTime) {
+        const readyTime = e.archetype === 'sentinel' ? 0.42 : e.archetype === 'rusher' ? 0.45 : 0.50;
+        if (
+          hasLos &&
+          e.spawnGraceTimer <= 0 &&
+          e.stateTimer >= readyTime &&
+          activeAttackers < maxAttackers &&
+          this.telegraphStaggerTimer <= 0
+        ) {
           e.state = 'telegraph';
           e.stateTimer = 0;
           e.losLostTimer = 0;
-          e.telegraphDuration = Math.max(0.50, stats.telegraphDuration * telegraphScale);
+          e.telegraphDuration = Math.max(
+            MIN_TELEGRAPH_FLOOR_SEC,
+            stats.telegraphDuration * telegraphScale,
+          );
+          activeAttackers++;
+          this.telegraphStaggerTimer = TELEGRAPH_STAGGER_SEC;
           ctx.onTelegraph?.(pan);
         }
       } else if (e.state === 'telegraph') {
@@ -769,6 +806,8 @@ export class EnemyManager {
             e.state = 'alert';
             e.stateTimer = 0;
             e.telegraphAlpha = 0;
+            e.shotsFiredAtTarget = 0;
+            activeAttackers = Math.max(0, activeAttackers - 1);
           }
         } else {
           e.losLostTimer = 0;
@@ -814,12 +853,19 @@ export class EnemyManager {
           );
 
         if (muzzleLos) {
-          // Physical angular spread when player is sprinting, sliding, or airborne
-          let spreadRad = 0;
-          if (ctx.playerGrounded === false) spreadRad += 0.042;
-          if (ctx.playerSliding) spreadRad += 0.036;
-          else if (ctx.playerSprinting) spreadRad += 0.022;
-          spreadRad = Math.min(0.055, spreadRad);
+          // Genuine angular inaccuracy: base spread + first-shot acquisition penalty + movement/evasion spread
+          const firstShotPenalty = e.shotsFiredAtTarget === 0 ? 0.045 : 0;
+          const moveSpeed = Math.max(0, ctx.playerSpeed ?? 0);
+          const strafeSpread = moveSpeed > 1.2 ? Math.min(1, moveSpeed / 7.0) * 0.045 : 0;
+          let evasionSpread = 0;
+          if (ctx.playerGrounded === false) evasionSpread += 0.075;
+          if (ctx.playerSliding) evasionSpread += 0.065;
+          else if (ctx.playerSprinting) evasionSpread += 0.035;
+          const spreadRad = Math.min(
+            0.16,
+            stats.baseSpreadRad + firstShotPenalty + strafeSpread + evasionSpread,
+          );
+          e.shotsFiredAtTarget += 1;
 
           let sdx = mnx;
           let sdy = mny;
@@ -916,10 +962,13 @@ export class EnemyManager {
           e.state = 'recover';
           e.stateTimer = 0;
           e.telegraphAlpha = 0.85;
+          activeAttackers = Math.max(0, activeAttackers - 1);
         } else {
           e.state = 'alert';
           e.stateTimer = 0;
           e.telegraphAlpha = 0;
+          e.shotsFiredAtTarget = 0;
+          activeAttackers = Math.max(0, activeAttackers - 1);
         }
       } else if (e.state === 'recover') {
         e.stateTimer += safeDt;

@@ -31,6 +31,7 @@ export interface PlayerLevelColliders {
 export interface PlayerUpdateOptions {
   isAds?: boolean;
   movementLocked?: boolean;
+  lookSensitivityScale?: number;
 }
 
 interface MovementProfile {
@@ -64,6 +65,7 @@ const DEG_TO_RAD = Math.PI / 180;
 const MAX_PITCH = Math.PI * 0.485;
 const MOUSE_SENS_RAD = 0.0022;
 const LEAN_WALL_MARGIN = 0.16;
+const POST_HIT_INVULN_SEC = 0.35;
 
 const KILLHOUSE_PROFILE: MovementProfile = {
   walkSpeed: 5.2,
@@ -167,6 +169,7 @@ export class PlayerController {
   // Damage, recoil & flinch feedback
   private damageFlashAlpha = 0;
   private damageAngleRad: number | null = null;
+  private damageGraceTimer = 0;
   private flinchPitch = 0;
   private flinchRoll = 0;
   private recoilPitch = 0;
@@ -240,6 +243,7 @@ export class PlayerController {
 
     this.damageFlashAlpha = 0;
     this.damageAngleRad = null;
+    this.damageGraceTimer = 0;
     this.flinchPitch = 0;
     this.flinchRoll = 0;
     this.recoilPitch = 0;
@@ -261,6 +265,9 @@ export class PlayerController {
     const p = this.profile;
 
     // 1. Decay visual/damage/recoil feedback even when movement locked
+    if (this.damageGraceTimer > 0) {
+      this.damageGraceTimer = Math.max(0, this.damageGraceTimer - dt);
+    }
     if (this.damageFlashAlpha > 0) {
       this.damageFlashAlpha = Math.max(0, this.damageFlashAlpha - dt * 2.2);
       if (this.damageFlashAlpha === 0) {
@@ -281,7 +288,11 @@ export class PlayerController {
     // 2. Mouse look
     const { dx, dy } = input.consumeMouseDelta(this.scratchMouseDelta);
     if (dx !== 0 || dy !== 0) {
-      const sens = MOUSE_SENS_RAD * settings.sensitivity;
+      const lookScale =
+        options?.lookSensitivityScale !== undefined
+          ? clamp(options.lookSensitivityScale, 0.1, 2.0)
+          : 1.0;
+      const sens = MOUSE_SENS_RAD * settings.sensitivity * lookScale;
       this.yaw -= dx * sens;
       this.pitch -= (settings.invertY ? -dy : dy) * sens;
       this.pitch = clamp(this.pitch, -MAX_PITCH, MAX_PITCH);
@@ -688,10 +699,11 @@ export class PlayerController {
   }
 
   takeDamage(amount: number, sourcePos?: Vec3Like): void {
-    if (amount <= 0 || this.health <= 0) return;
+    if (amount <= 0 || this.health <= 0 || this.damageGraceTimer > 0) return;
 
     this.health = Math.max(0, this.health - amount);
     this.damageFlashAlpha = 1.0;
+    this.damageGraceTimer = POST_HIT_INVULN_SEC;
 
     if (sourcePos) {
       const dx = sourcePos.x - this.pos.x;
@@ -728,6 +740,7 @@ export class PlayerController {
     this.health = this.maxHealth;
     this.damageFlashAlpha = 0;
     this.damageAngleRad = null;
+    this.damageGraceTimer = 0;
   }
 
   isAlive(): boolean {

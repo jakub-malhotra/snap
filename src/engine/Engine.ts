@@ -7,7 +7,7 @@ import { ReplaySystem } from '../replay/ReplaySystem';
 import { UIManager } from '../ui/UIManager';
 import { WeaponModels } from '../weapons/WeaponModels';
 import { WeaponSystem } from '../weapons/WeaponSystem';
-import { InputManager } from './InputManager';
+import { InputManager, computeAdsSensitivityScale } from './InputManager';
 import { createMaterialPalette, createSkyDome } from './Materials';
 import { ParticleSystem } from './Particles';
 import { raycastWorld } from './Physics';
@@ -749,7 +749,12 @@ export class Engine {
     const firePressed = this.input.wasMousePressed(0);
     const reloadPressed = this.input.wasPressed('KeyR');
 
-    this.player.update(dt, this.input, level, { isAds: adsHeld });
+    const preWeaponSnap = this.weaponSystem.getSnapshot();
+    const lookSensitivityScale = computeAdsSensitivityScale(
+      preWeaponSnap.adsProgress,
+      preWeaponSnap.weaponId,
+    );
+    this.player.update(dt, this.input, level, { isAds: adsHeld, lookSensitivityScale });
 
     this.weaponSystem.update(
       dt,
@@ -782,9 +787,12 @@ export class Engine {
       playerPos,
       playerEye: eye,
       playerYaw: playerEuler.yaw,
+      playerSpeed: this.player.getSpeed(),
       playerSprinting: this.player.isSprinting(),
       playerSliding: this.player.isSliding(),
       playerGrounded: this.player.isGrounded(),
+      maxConcurrentAttackers:
+        this.mode === 'gauntlet' ? (this.waveDirector.wave <= 1 ? 1 : 2) : 2,
       boxes: level.boxes,
       ramps: level.ramps,
       raycastWorld: (o, d, maxDist, out) =>

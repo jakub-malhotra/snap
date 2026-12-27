@@ -6,7 +6,11 @@ import {
   SENSITIVITY_MIN,
   SETTINGS_STORAGE_KEY,
   type Settings,
+  type WeaponId,
 } from './types';
+
+export const CARBINE_ADS_SENS_SCALE = 0.72;
+export const SNIPER_ADS_SENS_SCALE = 0.45;
 
 const MAX_MOUSE_DELTA = 250;
 
@@ -21,6 +25,13 @@ const PREVENT_DEFAULT_CODES = new Set([
 
 function clamp(value: number, min: number, max: number): number {
   return value < min ? min : value > max ? max : value;
+}
+
+export function computeAdsSensitivityScale(adsProgress: number, weaponId: WeaponId): number {
+  const t = clamp(adsProgress, 0, 1);
+  const smooth = t * t * (3 - 2 * t);
+  const target = weaponId === 'sniper' ? SNIPER_ADS_SENS_SCALE : CARBINE_ADS_SENS_SCALE;
+  return 1 + (target - 1) * smooth;
 }
 
 function sanitizeSettings(raw: Partial<Settings> | null | undefined): Settings {

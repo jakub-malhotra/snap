@@ -1,5 +1,10 @@
 import { describe, expect, it } from 'vitest';
-import { InputManager } from '../engine/InputManager';
+import {
+  CARBINE_ADS_SENS_SCALE,
+  InputManager,
+  SNIPER_ADS_SENS_SCALE,
+  computeAdsSensitivityScale,
+} from '../engine/InputManager';
 import { PlayerController } from '../engine/PlayerController';
 import type { ColliderBox } from '../engine/types';
 import { WeaponSystem } from '../weapons/WeaponSystem';
@@ -7,6 +12,8 @@ import { WeaponSystem } from '../weapons/WeaponSystem';
 function createMockInput() {
   const down = new Set<string>();
   const pressed = new Set<string>();
+  let mouseDx = 0;
+  let mouseDy = 0;
   const settings = {
     sensitivity: 1.0,
     fov: 90,
@@ -18,12 +25,16 @@ function createMockInput() {
     isDown: (code: string) => down.has(code),
     wasPressed: (code: string) => pressed.has(code),
     consumeMouseDelta: (out?: { dx: number; dy: number }) => {
+      const dx = mouseDx;
+      const dy = mouseDy;
+      mouseDx = 0;
+      mouseDy = 0;
       if (out) {
-        out.dx = 0;
-        out.dy = 0;
+        out.dx = dx;
+        out.dy = dy;
         return out;
       }
-      return { dx: 0, dy: 0 };
+      return { dx, dy };
     },
     getSettings: () => ({ ...settings }),
     getSettingsReadonly: () => settings,
@@ -35,6 +46,10 @@ function createMockInput() {
       else down.delete(code);
       if (isPressed) pressed.add(code);
       else pressed.delete(code);
+    },
+    addMouseDelta: (dx: number, dy: number) => {
+      mouseDx += dx;
+      mouseDy += dy;
     },
     clearPressed: () => pressed.clear(),
   };
@@ -96,6 +111,7 @@ describe('Combat & Movement Fixes', () => {
   });
 
   it('PlayerController.heal() clamps at maxHealth and does not revive dead players', () => {
+    const { input } = createMockInput();
     const player = new PlayerController(null);
     player.reset({ position: { x: 0, y: 0, z: 0 }, yaw: 0 }, 'gauntlet');
 
@@ -106,11 +122,69 @@ describe('Combat & Movement Fixes', () => {
     player.heal(100);
     expect(player.getHealth()).toBe(100);
 
+    // Advance past 0.35s post-hit invulnerability grace period
+    for (let i = 0; i < 8; i++) {
+      player.update(0.05, input, level);
+    }
+
     player.takeDamage(120);
     expect(player.getHealth()).toBe(0);
     expect(player.isAlive()).toBe(false);
     player.heal(35);
     expect(player.getHealth()).toBe(0);
+  });
+
+  it('scales mouse sensitivity smoothly for carbine ADS and sniper zoom', () => {
+    expect(computeAdsSensitivityScale(0, 'carbine')).toBeCloseTo(1.0, 6);
+    expect(computeAdsSensitivityScale(0, 'sniper')).toBeCloseTo(1.0, 6);
+    expect(computeAdsSensitivityScale(1, 'carbine')).toBeCloseTo(CARBINE_ADS_SENS_SCALE, 6);
+    expect(computeAdsSensitivityScale(1, 'sniper')).toBeCloseTo(SNIPER_ADS_SENS_SCALE, 6);
+    expect(CARBINE_ADS_SENS_SCALE).toBeGreaterThanOrEqual(0.7);
+    expect(CARBINE_ADS_SENS_SCALE).toBeLessThanOrEqual(0.75);
+    expect(SNIPER_ADS_SENS_SCALE).toBeGreaterThanOrEqual(0.42);
+    expect(SNIPER_ADS_SENS_SCALE).toBeLessThanOrEqual(0.5);
+    expect(computeAdsSensitivityScale(0.5, 'carbine')).toBeCloseTo(0.86, 6);
+    expect(computeAdsSensitivityScale(0.5, 'sniper')).toBeCloseTo(0.725, 6);
+
+    const { input, addMouseDelta } = createMockInput();
+    const hipPlayer = new PlayerController(null);
+    hipPlayer.reset({ position: { x: 0, y: 0, z: 0 }, yaw: 0 }, 'gauntlet');
+    addMouseDelta(100, 0);
+    hipPlayer.update(0.016, input, level, { lookSensitivityScale: 1.0 });
+    const hipYaw = hipPlayer.getViewEuler().yaw;
+
+    const scopedPlayer = new PlayerController(null);
+    scopedPlayer.reset({ position: { x: 0, y: 0, z: 0 }, yaw: 0 }, 'gauntlet');
+    addMouseDelta(100, 0);
+    scopedPlayer.update(0.016, input, level, { lookSensitivityScale: SNIPER_ADS_SENS_SCALE });
+    const scopedYaw = scopedPlayer.getViewEuler().yaw;
+
+    expect(scopedYaw / hipYaw).toBeCloseTo(SNIPER_ADS_SENS_SCALE, 6);
+  });
+
+  it('grants a 0.35s post-hit damage grace window preventing same-frame insta-delete', () => {
+    const { input } = createMockInput();
+    const player = new PlayerController(null);
+    player.reset({ position: { x: 0, y: 0, z: 0 }, yaw: 0 }, 'gauntlet');
+
+    player.takeDamage(16);
+    expect(player.getHealth()).toBe(84);
+
+    // Immediate back-to-back hits inside 0.35s grace window deal 0 damage
+    player.takeDamage(16);
+    player.takeDamage(16);
+    expect(player.getHealth()).toBe(84);
+
+    // Still protected at 0.30s
+    for (let i = 0; i < 6; i++) player.update(0.05, input, level);
+    player.takeDamage(16);
+    expect(player.getHealth()).toBe(84);
+
+    // Vulnerable again after >= 0.35s
+    player.update(0.05, input, level);
+    player.update(0.02, input, level);
+    player.takeDamage(16);
+    expect(player.getHealth()).toBe(68);
   });
 
   it('aligns sniper zero-spread lock to adsProgress >= 0.815', () => {

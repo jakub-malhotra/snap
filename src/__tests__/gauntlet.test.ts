@@ -1,5 +1,5 @@
 import * as THREE from 'three';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { raycastWorld } from '../engine/Physics';
 import type { ColliderBox, IParticleSystem, MaterialPalette } from '../engine/types';
 import { EnemyManager } from '../entities/EnemyManager';
@@ -116,7 +116,7 @@ describe('Gauntlet Rebalance & Enemy Fixes', () => {
     }
   });
 
-  it('enforces 1.8s spawn grace period before lock-on and applies Wave 1 telegraph & 18-24 damage', () => {
+  it('enforces 1.8s spawn grace period before lock-on and applies Wave 1 telegraph (1.1-1.4s), 0.70s floor, and 12-16 damage', () => {
     const palette = createStubPalette();
     const em = new EnemyManager(palette, createStubParticles());
     const floor: ColliderBox = { minX: -40, minY: -1, minZ: -40, maxX: 40, maxY: 0, maxZ: 40 };
@@ -133,16 +133,17 @@ describe('Gauntlet Rebalance & Enemy Fixes', () => {
     let firedDamage = -1;
     let t = 0;
 
-    const tick = (dt: number) => {
+    const tick = (dt: number, waveNumber = 1) => {
       t += dt;
       em.update(dt, {
         playerPos: { x: 0, y: 0, z: 0 },
         playerEye: { x: 0, y: 1.65, z: 0 },
         playerYaw: 0,
+        playerSpeed: 0,
         boxes: [floor],
         ramps: [],
         raycastWorld: (o, d, maxDist, out) => raycastWorld(o, d, maxDist, [floor], [], out),
-        waveNumber: 1,
+        waveNumber,
         onTelegraph: () => {
           telegraphed++;
           if (telegraphTime < 0) telegraphTime = t;
@@ -158,23 +159,163 @@ describe('Gauntlet Rebalance & Enemy Fixes', () => {
     expect(telegraphed).toBe(0);
     expect(firedDamage).toBe(-1);
 
-    // Advance until telegraph + shot fire
-    let fireTime = -1;
-    for (let i = 0; i < 40; i++) {
-      tick(0.05);
-      if (firedDamage >= 0 && fireTime < 0) {
-        fireTime = t;
-        break;
+    // Deterministic center shot so we assert exact hit damage (12 for rusher)
+    const randSpy = vi.spyOn(Math, 'random').mockReturnValue(0);
+    try {
+      let fireTime = -1;
+      for (let i = 0; i < 60; i++) {
+        tick(0.05);
+        if (firedDamage >= 0 && fireTime < 0) {
+          fireTime = t;
+          break;
+        }
+      }
+
+      expect(telegraphed).toBe(1);
+      expect(telegraphTime).toBeGreaterThanOrEqual(1.8);
+      expect(firedDamage).toBe(12);
+      // Wave 1 rusher telegraph duration is 1.15s (within [1.1, 1.4])
+      const elapsedTelegraph = fireTime - telegraphTime;
+      expect(elapsedTelegraph).toBeGreaterThanOrEqual(1.1);
+      expect(elapsedTelegraph).toBeLessThanOrEqual(1.45);
+    } finally {
+      randSpy.mockRestore();
+    }
+
+    // Verify high-wave telegraph floor >= 0.70s
+    em.clear();
+    em.spawn({
+      position: { x: 0, y: 0, z: -15 },
+      yaw: 0,
+      archetype: 'rusher',
+      spawnGraceSec: 0,
+    });
+    telegraphTime = -1;
+    firedDamage = -1;
+    t = 0;
+    let highFireTime = -1;
+    const randSpy2 = vi.spyOn(Math, 'random').mockReturnValue(0);
+    try {
+      for (let i = 0; i < 60; i++) {
+        tick(0.05, 20);
+        if (firedDamage >= 0 && highFireTime < 0) {
+          highFireTime = t;
+          break;
+        }
+      }
+      expect(highFireTime - telegraphTime).toBeGreaterThanOrEqual(0.70);
+    } finally {
+      randSpy2.mockRestore();
+    }
+    em.dispose();
+  });
+
+  it('produces genuine misses on first shots and against evasive players', () => {
+    const palette = createStubPalette();
+    const em = new EnemyManager(palette, createStubParticles());
+    const floor: ColliderBox = { minX: -40, minY: -1, minZ: -40, maxX: 40, maxY: 0, maxZ: 40 };
+
+    // Deterministic spread radius (0.85 -> near outer cone) across 8 evenly spaced angles
+    let misses = 0;
+    const trials = 8;
+    for (let trial = 0; trial < trials; trial++) {
+      em.clear();
+      em.spawn({
+        position: { x: 0, y: 0, z: -18 },
+        yaw: 0,
+        archetype: 'rusher',
+        spawnGraceSec: 0,
+      });
+
+      let callIdx = 0;
+      const randSpy = vi.spyOn(Math, 'random').mockImplementation(() => {
+        const val = callIdx === 0 ? 0.85 : trial / trials;
+        callIdx++;
+        return val;
+      });
+      try {
+        let fired = false;
+        for (let i = 0; i < 80; i++) {
+          em.update(0.05, {
+            playerPos: { x: 0, y: 0, z: 0 },
+            playerEye: { x: 0, y: 1.65, z: 0 },
+            playerYaw: 0,
+            playerSpeed: 8.5,
+            playerSprinting: true,
+            boxes: [floor],
+            ramps: [],
+            raycastWorld: (o, d, maxDist, out) => raycastWorld(o, d, maxDist, [floor], [], out),
+            waveNumber: 1,
+            onFire: (_start, _end, damage) => {
+              fired = true;
+              if (damage === 0) misses++;
+            },
+          });
+          if (fired) break;
+        }
+        expect(fired).toBe(true);
+      } finally {
+        randSpy.mockRestore();
       }
     }
 
-    expect(telegraphed).toBe(1);
-    expect(telegraphTime).toBeGreaterThanOrEqual(1.8);
-    expect(firedDamage).toBe(18);
-    // Wave 1 rusher telegraph duration is 0.90s (within [0.85, 1.1])
-    const elapsedTelegraph = fireTime - telegraphTime;
-    expect(elapsedTelegraph).toBeGreaterThanOrEqual(0.85);
-    expect(elapsedTelegraph).toBeLessThanOrEqual(1.15);
+    expect(misses).toBe(trials);
+    em.dispose();
+  });
+
+  it('caps simultaneous telegraphing enemies via attack tokens (1 on Wave 1, 2 on Wave 2+)', () => {
+    const palette = createStubPalette();
+    const em = new EnemyManager(palette, createStubParticles());
+    const floor: ColliderBox = { minX: -40, minY: -1, minZ: -40, maxX: 40, maxY: 0, maxZ: 40 };
+
+    const spawnFive = () => {
+      em.clear();
+      for (let i = 0; i < 5; i++) {
+        em.spawn({
+          position: { x: (i - 2) * 3.0, y: 0, z: -18 },
+          yaw: 0,
+          archetype: 'rusher',
+          spawnGraceSec: 0,
+        });
+      }
+    };
+
+    const runAndTrackPeak = (maxConcurrentAttackers: number, waveNumber: number) => {
+      let currentActive = 0;
+      let peakActive = 0;
+      let totalTelegraphs = 0;
+      for (let i = 0; i < 80; i++) {
+        em.update(0.05, {
+          playerPos: { x: 0, y: 0, z: 0 },
+          playerEye: { x: 0, y: 1.65, z: 0 },
+          playerYaw: 0,
+          maxConcurrentAttackers,
+          boxes: [floor],
+          ramps: [],
+          raycastWorld: (o, d, maxDist, out) => raycastWorld(o, d, maxDist, [floor], [], out),
+          waveNumber,
+          onTelegraph: () => {
+            totalTelegraphs++;
+            currentActive++;
+            if (currentActive > peakActive) peakActive = currentActive;
+          },
+          onFire: () => {
+            currentActive = Math.max(0, currentActive - 1);
+          },
+        });
+      }
+      return { peakActive, totalTelegraphs };
+    };
+
+    spawnFive();
+    const wave1 = runAndTrackPeak(1, 1);
+    expect(wave1.totalTelegraphs).toBeGreaterThanOrEqual(2);
+    expect(wave1.peakActive).toBeLessThanOrEqual(1);
+
+    spawnFive();
+    const wave2 = runAndTrackPeak(2, 2);
+    expect(wave2.totalTelegraphs).toBeGreaterThanOrEqual(3);
+    expect(wave2.peakActive).toBeLessThanOrEqual(2);
     em.dispose();
   });
 
