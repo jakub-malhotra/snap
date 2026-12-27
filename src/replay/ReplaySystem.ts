@@ -18,6 +18,12 @@ export function lerpAngle(a: number, b: number, t: number): number {
   return a + diff * t;
 }
 
+function computeSniperScopeAlpha(adsProgress: number): number {
+  if (adsProgress <= 0.78) return 0;
+  if (adsProgress >= 0.88) return 1;
+  return (adsProgress - 0.78) / 0.1;
+}
+
 export interface ReplayPlaybackStep {
   frame: ReplayFrame;
   progress: number;
@@ -92,6 +98,8 @@ export class ReplaySystem {
     slot.fov = frame.fov;
     slot.weaponId = frame.weaponId;
     slot.adsProgress = frame.adsProgress;
+    slot.scopeAlpha =
+      frame.scopeAlpha ?? (frame.weaponId === 'sniper' ? computeSniperScopeAlpha(frame.adsProgress) : 0);
     slot.recoilZ = frame.recoilZ;
     slot.recoilPitch = frame.recoilPitch;
     slot.boltProgress = frame.boltProgress;
@@ -368,6 +376,7 @@ export class ReplaySystem {
     out.fov = src.fov;
     out.weaponId = src.weaponId;
     out.adsProgress = src.adsProgress;
+    out.scopeAlpha = src.scopeAlpha ?? 0;
     out.recoilZ = src.recoilZ;
     out.recoilPitch = src.recoilPitch;
     out.boltProgress = src.boltProgress;
@@ -425,6 +434,7 @@ export class ReplaySystem {
     out.fov = lerp(a.fov, b.fov, t);
     out.weaponId = t < 1 ? a.weaponId : b.weaponId;
     out.adsProgress = lerp(a.adsProgress, b.adsProgress, t);
+    out.scopeAlpha = lerp(a.scopeAlpha ?? 0, b.scopeAlpha ?? 0, t);
     out.recoilZ = lerp(a.recoilZ, b.recoilZ, t);
     out.recoilPitch = lerp(a.recoilPitch, b.recoilPitch, t);
     out.boltProgress = lerp(a.boltProgress, b.boltProgress, t);
@@ -516,6 +526,7 @@ function createEmptyFrame(): ReplayFrame {
     fov: 90,
     weaponId: 'carbine',
     adsProgress: 0,
+    scopeAlpha: 0,
     recoilZ: 0,
     recoilPitch: 0,
     boltProgress: 0,

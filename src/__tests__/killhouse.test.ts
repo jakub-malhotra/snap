@@ -4,6 +4,7 @@ import type { ColliderBox, MaterialPalette } from '../engine/types';
 import {
   generateKillhouse,
   nudgeToClearSpot,
+  verifyKillhouseEnclosure,
   verifyKillhouseWalkability,
   type KillhouseBeaconVisuals,
 } from '../modes/KillhouseMode';
@@ -95,6 +96,12 @@ describe('KillhouseMode - generateKillhouse', () => {
       expect(
         verifyKillhouseWalkability(level),
         `seed ${seed} failed walkability BFS`,
+      ).toBe(true);
+
+      // Every room's 4 perimeter edges must be completely enclosed (zero gaps to exterior void)
+      expect(
+        verifyKillhouseEnclosure(level),
+        `seed ${seed} has open exterior wall gap`,
       ).toBe(true);
     }
   });

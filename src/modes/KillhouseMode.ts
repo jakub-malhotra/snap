@@ -39,6 +39,9 @@ interface DoorSpec {
   height: number;
   worldX: number;
   worldZ: number;
+  spanMin?: number;
+  spanMax?: number;
+  wallHeight?: number;
 }
 
 interface RoomSpec {
@@ -472,7 +475,7 @@ function roomsOverlap(
   maxX: number,
   maxZ: number,
   others: readonly RoomSpec[],
-  pad = 0.55,
+  pad = 0.9,
 ): boolean {
   for (let i = 0; i < others.length; i++) {
     const o = others[i];
@@ -743,28 +746,40 @@ function addRoomWalls(b: LevelBuilder, palette: MaterialPalette, room: RoomSpec)
     if (wall === 'N') {
       const zCenter = minZ - t * 0.5;
       if (door) {
-        b.addZWallWithDoor(minX - t, maxX + t, zCenter, door.center, door.width, door.height, h);
+        const spanMin = door.spanMin ?? minX - t;
+        const spanMax = door.spanMax ?? maxX + t;
+        const wallH = door.wallHeight ?? h;
+        b.addZWallWithDoor(spanMin, spanMax, zCenter, door.center, door.width, door.height, wallH);
       } else {
         b.addBox(minX - t, 0, minZ - t, maxX + t, h, minZ, 'concrete');
       }
     } else if (wall === 'S') {
       const zCenter = maxZ + t * 0.5;
       if (door) {
-        b.addZWallWithDoor(minX - t, maxX + t, zCenter, door.center, door.width, door.height, h);
+        const spanMin = door.spanMin ?? minX - t;
+        const spanMax = door.spanMax ?? maxX + t;
+        const wallH = door.wallHeight ?? h;
+        b.addZWallWithDoor(spanMin, spanMax, zCenter, door.center, door.width, door.height, wallH);
       } else {
         b.addBox(minX - t, 0, maxZ, maxX + t, h, maxZ + t, 'concrete');
       }
     } else if (wall === 'W') {
       const xCenter = minX - t * 0.5;
       if (door) {
-        b.addXWallWithDoor(minZ - t, maxZ + t, xCenter, door.center, door.width, door.height, h);
+        const spanMin = door.spanMin ?? minZ - t;
+        const spanMax = door.spanMax ?? maxZ + t;
+        const wallH = door.wallHeight ?? h;
+        b.addXWallWithDoor(spanMin, spanMax, xCenter, door.center, door.width, door.height, wallH);
       } else {
         b.addBox(minX - t, 0, minZ - t, minX, h, maxZ + t, 'concrete');
       }
     } else {
       const xCenter = maxX + t * 0.5;
       if (door) {
-        b.addXWallWithDoor(minZ - t, maxZ + t, xCenter, door.center, door.width, door.height, h);
+        const spanMin = door.spanMin ?? minZ - t;
+        const spanMax = door.spanMax ?? maxZ + t;
+        const wallH = door.wallHeight ?? h;
+        b.addXWallWithDoor(spanMin, spanMax, xCenter, door.center, door.width, door.height, wallH);
       } else {
         b.addBox(maxX, 0, minZ - t, maxX + t, h, maxZ + t, 'concrete');
       }
@@ -1155,6 +1170,133 @@ export function verifyKillhouseWalkability(level: LevelGeometryData): boolean {
 }
 
 /**
+ * Verifies complete exterior wall enclosure for procedural Killhouse levels:
+ * 1) Chest-height (y = 1.5m) flood-fill from playerSpawn reaches finishZone.center
+ *    and never escapes to the outer void border.
+ * 2) Upper perimeter check (y = 3.5m, above doorway header) verifies no gaps caused
+ *    by ceiling height mismatches across adjacent rooms.
+ */
+export function verifyKillhouseEnclosure(level: LevelGeometryData): boolean {
+  const fz = level.finishZone;
+  if (!fz) return false;
+
+  const cellSize = 0.25;
+  const probeR = 0.06;
+
+  let minX = Infinity;
+  let maxX = -Infinity;
+  let minZ = Infinity;
+  let maxZ = -Infinity;
+  for (let i = 0; i < level.boxes.length; i++) {
+    const b = level.boxes[i];
+    if (b.maxY <= 0.05 && b.minY < 0) {
+      minX = Math.min(minX, b.minX);
+      maxX = Math.max(maxX, b.maxX);
+      minZ = Math.min(minZ, b.minZ);
+      maxZ = Math.max(maxZ, b.maxZ);
+    }
+  }
+  if (!Number.isFinite(minX)) return false;
+
+  minX -= 2.0;
+  maxX += 2.0;
+  minZ -= 2.0;
+  maxZ += 2.0;
+
+  const cols = Math.max(1, Math.ceil((maxX - minX) / cellSize));
+  const rows = Math.max(1, Math.ceil((maxZ - minZ) / cellSize));
+
+  const isSolidAt = (x: number, y: number, z: number, pad = probeR): boolean => {
+    for (let i = 0; i < level.boxes.length; i++) {
+      const b = level.boxes[i];
+      if (b.minY >= y || b.maxY <= y) continue;
+      if (
+        x + pad > b.minX &&
+        x - pad < b.maxX &&
+        z + pad > b.minZ &&
+        z - pad < b.maxZ
+      ) {
+        return true;
+      }
+    }
+    return false;
+  };
+
+  const toIdx = (cx: number, cz: number) => cz * cols + cx;
+  const toCell = (x: number, z: number): [number, number] => [
+    Math.max(0, Math.min(cols - 1, Math.floor((x - minX) / cellSize))),
+    Math.max(0, Math.min(rows - 1, Math.floor((z - minZ) / cellSize))),
+  ];
+
+  const [sx, sz] = toCell(level.playerSpawn.position.x, level.playerSpawn.position.z);
+  const [tx, tz] = toCell(fz.center.x, fz.center.z);
+
+  const visited = new Uint8Array(cols * rows);
+  const qx: number[] = [sx];
+  const qz: number[] = [sz];
+  visited[toIdx(sx, sz)] = 1;
+
+  let reachedFinish = false;
+  const dirs = [
+    [1, 0],
+    [-1, 0],
+    [0, 1],
+    [0, -1],
+  ];
+
+  let head = 0;
+  while (head < qx.length) {
+    const cx = qx[head];
+    const cz = qz[head];
+    head++;
+
+    if (cx === 0 || cx === cols - 1 || cz === 0 || cz === rows - 1) {
+      // Flood-fill leaked into the exterior void -> missing wall gap!
+      return false;
+    }
+    if (Math.abs(cx - tx) <= 2 && Math.abs(cz - tz) <= 2) {
+      reachedFinish = true;
+    }
+
+    for (let d = 0; d < 4; d++) {
+      const nx = cx + dirs[d][0];
+      const nz = cz + dirs[d][1];
+      const nIdx = toIdx(nx, nz);
+      if (visited[nIdx]) continue;
+      const wx = minX + (nx + 0.5) * cellSize;
+      const wz = minZ + (nz + 0.5) * cellSize;
+      if (isSolidAt(wx, 1.5, wz, probeR)) continue;
+      visited[nIdx] = 1;
+      qx.push(nx);
+      qz.push(nz);
+    }
+  }
+
+  if (!reachedFinish) return false;
+
+  // Verify upper wall integrity (y = 3.5m, above DOOR_HEIGHT) on all 4 sides of every room
+  const rooms = level.group.userData.rooms as
+    | Array<{ minX: number; maxX: number; minZ: number; maxZ: number; height: number }>
+    | undefined;
+  if (rooms && rooms.length > 0) {
+    const halfT = WALL_THICKNESS * 0.5;
+    for (const r of rooms) {
+      const checkY = Math.min(3.5, r.height - 0.1);
+      for (let x = r.minX + 0.2; x <= r.maxX - 0.2; x += 0.25) {
+        if (!isSolidAt(x, checkY, r.minZ - halfT, 0.02)) return false;
+        if (!isSolidAt(x, checkY, r.maxZ + halfT, 0.02)) return false;
+      }
+      for (let z = r.minZ + 0.2; z <= r.maxZ - 0.2; z += 0.25) {
+        if (!isSolidAt(r.minX - halfT, checkY, z, 0.02)) return false;
+        if (!isSolidAt(r.maxX + halfT, checkY, z, 0.02)) return false;
+      }
+    }
+  }
+
+  return true;
+}
+
+/**
  * Generates a truly procedural 6-room Zen-Brutalist CQB Killhouse course per seed.
  * Varies room topology (turns, L-bends, doglegs), dimensions, ceiling heights, skylights,
  * doorway offsets, verticality (ramps / stepped platforms), and mixed cover archetypes.
@@ -1261,19 +1403,42 @@ export function generateKillhouse(palette: MaterialPalette, seed = 1337): LevelG
       candidate = buildCandidateRoom(idx, prev, '-z', width, depth, height, skylight, archetype, rng);
     }
 
-    // Wire exitDoor on previous room to match candidate's entryDoor
+    // Wire exitDoor on previous room to cover exact union span & max height of BOTH rooms
+    const exitWall = headingToExitWall(candidate.headingIn);
+    const spanMin =
+      exitWall === 'N' || exitWall === 'S'
+        ? Math.min(prev.minX, candidate.minX) - WALL_THICKNESS
+        : Math.min(prev.minZ, candidate.minZ) - WALL_THICKNESS;
+    const spanMax =
+      exitWall === 'N' || exitWall === 'S'
+        ? Math.max(prev.maxX, candidate.maxX) + WALL_THICKNESS
+        : Math.max(prev.maxZ, candidate.maxZ) + WALL_THICKNESS;
+    const wallHeight = Math.max(prev.height, candidate.height);
+
     prev.headingOut = candidate.headingIn;
     prev.exitDoor = {
-      wall: headingToExitWall(candidate.headingIn),
+      wall: exitWall,
       center: candidate.entryDoor!.center,
       width: candidate.entryDoor!.width,
       height: candidate.entryDoor!.height,
       worldX: candidate.entryDoor!.worldX,
       worldZ: candidate.entryDoor!.worldZ,
+      spanMin,
+      spanMax,
+      wallHeight,
     };
 
     rooms.push(candidate);
   }
+
+  // Record room footprints for enclosure auditing / testing
+  b.group.userData.rooms = rooms.map((r) => ({
+    minX: r.minX,
+    maxX: r.maxX,
+    minZ: r.minZ,
+    maxZ: r.maxZ,
+    height: r.height,
+  }));
 
   // Compute bounding box spanning all 6 rooms and add a single seamless floor slab
   let bMinX = Infinity;

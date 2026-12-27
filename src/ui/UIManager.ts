@@ -430,7 +430,20 @@ export class UIManager {
     }
 
     if (screen === 'replay') {
-      this.updateReplay(0);
+      if (this.scopeEl.parentElement !== this.replayScreen) {
+        this.replayScreen.insertBefore(this.scopeEl, this.replayScreen.firstChild);
+        this.replayScreen.insertBefore(this.hitmarkerEl, this.scopeEl.nextSibling);
+      }
+      this.updateReplay(0, 0, 0, false);
+    } else {
+      if (this.scopeEl.parentElement !== this.hudScreen) {
+        this.hudScreen.insertBefore(this.scopeEl, this.damageArcEl.nextSibling);
+        this.hudScreen.insertBefore(this.hitmarkerEl, this.crosshairEl.nextSibling);
+      }
+      if (screen !== 'playing') {
+        this.applyScopeAlpha(0);
+        this.applyHitmarker(0, false);
+      }
     }
   }
 
@@ -555,32 +568,20 @@ export class UIManager {
 
     const ads = clamp(state.adsProgress, 0, 1);
     const scopeAlpha = clamp(state.scopeAlpha, 0, 1);
-    const crosshairOpacity = scopeAlpha > 0.15 ? 0 : clamp(1 - ads * 0.92, 0, 1);
-    if (Math.abs(crosshairOpacity - this.lastCrosshairOpacity) > 0.01) {
+    const crosshairOpacity =
+      scopeAlpha > 0.05 || ads >= 0.6 ? 0 : clamp(1 - ads / 0.6, 0, 1);
+    if (
+      Math.abs(crosshairOpacity - this.lastCrosshairOpacity) > 0.01 ||
+      (crosshairOpacity === 0 && this.lastCrosshairOpacity !== 0)
+    ) {
       this.crosshairEl.style.opacity = crosshairOpacity.toFixed(3);
+      this.crosshairEl.style.visibility = crosshairOpacity > 0.005 ? 'visible' : 'hidden';
       this.lastCrosshairOpacity = crosshairOpacity;
     }
 
-    // Sniper scope overlay
-    if (Math.abs(scopeAlpha - this.lastScopeAlpha) > 0.005) {
-      this.scopeEl.style.opacity = scopeAlpha.toFixed(3);
-      this.scopeEl.style.visibility = scopeAlpha > 0.005 ? 'visible' : 'hidden';
-      this.lastScopeAlpha = scopeAlpha;
-    }
-
-    // Hitmarker flash
-    const hmAlpha = clamp(state.hitmarkerAlpha, 0, 1);
-    if (Math.abs(hmAlpha - this.lastHitmarkerAlpha) > 0.005) {
-      this.hitmarkerEl.style.opacity = hmAlpha.toFixed(3);
-      this.hitmarkerEl.style.visibility = hmAlpha > 0.01 ? 'visible' : 'hidden';
-      const scale = 1 + (1 - hmAlpha) * 0.14;
-      this.hitmarkerEl.style.transform = `scale(${scale.toFixed(3)})`;
-      this.lastHitmarkerAlpha = hmAlpha;
-    }
-    if (state.hitmarkerHeadshot !== this.lastHitmarkerHeadshot) {
-      this.hitmarkerEl.classList.toggle('is-headshot', state.hitmarkerHeadshot);
-      this.lastHitmarkerHeadshot = state.hitmarkerHeadshot;
-    }
+    // Sniper scope overlay & hitmarker flash
+    this.applyScopeAlpha(scopeAlpha);
+    this.applyHitmarker(state.hitmarkerAlpha, state.hitmarkerHeadshot);
 
     // Damage vignette + directional arc
     const dmgAlpha = clamp(state.damageFlashAlpha, 0, 1);
@@ -617,13 +618,50 @@ export class UIManager {
     }
   }
 
-  public updateReplay(progress: number): void {
+  private applyScopeAlpha(alpha: number): void {
+    const scopeAlpha = clamp(alpha, 0, 1);
+    if (
+      Math.abs(scopeAlpha - this.lastScopeAlpha) > 0.005 ||
+      (scopeAlpha === 0 && this.lastScopeAlpha !== 0)
+    ) {
+      this.scopeEl.style.opacity = scopeAlpha.toFixed(3);
+      this.scopeEl.style.visibility = scopeAlpha > 0.005 ? 'visible' : 'hidden';
+      this.lastScopeAlpha = scopeAlpha;
+    }
+  }
+
+  private applyHitmarker(alpha: number, isHeadshot: boolean): void {
+    const hmAlpha = clamp(alpha, 0, 1);
+    if (
+      Math.abs(hmAlpha - this.lastHitmarkerAlpha) > 0.005 ||
+      (hmAlpha === 0 && this.lastHitmarkerAlpha !== 0)
+    ) {
+      this.hitmarkerEl.style.opacity = hmAlpha.toFixed(3);
+      this.hitmarkerEl.style.visibility = hmAlpha > 0.01 ? 'visible' : 'hidden';
+      const scale = 1 + (1 - hmAlpha) * 0.14;
+      this.hitmarkerEl.style.transform = `scale(${scale.toFixed(3)})`;
+      this.lastHitmarkerAlpha = hmAlpha;
+    }
+    if (isHeadshot !== this.lastHitmarkerHeadshot) {
+      this.hitmarkerEl.classList.toggle('is-headshot', isHeadshot);
+      this.lastHitmarkerHeadshot = isHeadshot;
+    }
+  }
+
+  public updateReplay(
+    progress: number,
+    scopeAlpha = 0,
+    hitmarkerAlpha = 0,
+    hitmarkerHeadshot = false,
+  ): void {
     if (this.disposed) return;
     const p = clamp(progress, 0, 1);
     if (Math.abs(p - this.lastReplayScale) > 0.001) {
       this.replayFillEl.style.transform = `scaleX(${p.toFixed(4)})`;
       this.lastReplayScale = p;
     }
+    this.applyScopeAlpha(scopeAlpha);
+    this.applyHitmarker(hitmarkerAlpha, hitmarkerHeadshot);
   }
 
   public showSummary(stats: RunStats, hasReplay: boolean): void {

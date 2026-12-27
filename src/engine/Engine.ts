@@ -654,7 +654,7 @@ export class Engine {
     this.input.clearPressed();
     this.screen = 'replay';
     this.ui.setScreen('replay');
-    this.ui.updateReplay(0);
+    this.ui.updateReplay(0, 0, 0, false);
     return true;
   }
 
@@ -1132,6 +1132,7 @@ export class Engine {
       fov: this.worldCamera.fov,
       weaponId: w.weaponId,
       adsProgress: w.adsProgress,
+      scopeAlpha: w.scopeAlpha,
       recoilZ: w.recoilZ,
       recoilPitch: w.recoilPitch,
       boltProgress: w.boltProgress,
@@ -1180,7 +1181,10 @@ export class Engine {
       this.scratchEye,
     );
 
-    const scopeAlpha = f.weaponId === 'sniper' ? computeSniperScopeAlpha(f.adsProgress) : 0;
+    const scopeAlpha =
+      f.weaponId === 'sniper'
+        ? Math.max(f.scopeAlpha ?? 0, computeSniperScopeAlpha(f.adsProgress))
+        : 0;
     this.replayScopeAlpha = scopeAlpha;
     this.replayAdsProgress = f.adsProgress;
 
@@ -1202,7 +1206,7 @@ export class Engine {
 
     this.particles.update(dt * 0.25);
     this.hitmarkerAlpha = Math.max(0, this.hitmarkerAlpha - dt * 1.4);
-    this.ui.updateReplay(step.progress);
+    this.ui.updateReplay(step.progress, scopeAlpha, this.hitmarkerAlpha, this.hitmarkerHeadshot);
 
     if (step.done) {
       this.finishReplay();

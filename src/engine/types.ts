@@ -299,6 +299,7 @@ export interface ReplayFrame {
   fov: number;
   weaponId: WeaponId;
   adsProgress: number;
+  scopeAlpha?: number;
   recoilZ: number;
   recoilPitch: number;
   boltProgress: number;

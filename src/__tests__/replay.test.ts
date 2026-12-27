@@ -207,4 +207,33 @@ describe('ReplaySystem', () => {
     const bounds = replay.getWindowBounds()!;
     expect(bounds.end).toBeCloseTo((totalFrames - 1) * dt, 4);
   });
+
+  it('records and interpolates sniper adsProgress, scopeAlpha, and fov smoothly during replay', () => {
+    const replay = new ReplaySystem(60);
+    replay.recordFrame(
+      makeFrame(0.0, {
+        weaponId: 'sniper',
+        adsProgress: 0.0,
+        scopeAlpha: 0.0,
+        fov: 90,
+      }),
+    );
+    replay.recordFrame(
+      makeFrame(1.0, {
+        weaponId: 'sniper',
+        adsProgress: 1.0,
+        scopeAlpha: 1.0,
+        fov: 28,
+      }),
+    );
+
+    expect(replay.prepareHighlight(1.0)).toBe(true);
+    // 2.0s real time * 0.25 slow-mo = 0.5s replay midpoint
+    const step = replay.updatePlayback(2.0);
+    expect(step).not.toBeNull();
+    expect(step!.frame.weaponId).toBe('sniper');
+    expect(step!.frame.adsProgress).toBeCloseTo(0.5, 4);
+    expect(step!.frame.scopeAlpha).toBeCloseTo(0.5, 4);
+    expect(step!.frame.fov).toBeCloseTo(59, 4);
+  });
 });
