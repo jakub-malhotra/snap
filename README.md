@@ -37,3 +37,12 @@ Both modes feature lethal telegraphing enemy AI, accurate head vs. torso vs. low
 
 ```bash
 npm install && npm run dev
+```
+
+## Other Useful Scripts
+
+```bash
+npm run typecheck   # TypeScript strict check
+npm test            # Run Vitest unit tests
+npm run build       # Production build to dist/
+```
