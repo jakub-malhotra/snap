@@ -1,7 +1,13 @@
 import * as THREE from 'three';
 import { describe, expect, it, vi } from 'vitest';
 import { raycastWorld } from '../engine/Physics';
-import type { ColliderBox, IParticleSystem, MaterialPalette } from '../engine/types';
+import {
+  DIFFICULTY_CONFIGS,
+  type ColliderBox,
+  type DifficultyTier,
+  type IParticleSystem,
+  type MaterialPalette,
+} from '../engine/types';
 import { EnemyManager } from '../entities/EnemyManager';
 import {
   GAUNTLET_SPAWN_GRACE_SEC,
@@ -174,9 +180,9 @@ describe('Gauntlet Rebalance & Enemy Fixes', () => {
       expect(telegraphed).toBe(1);
       expect(telegraphTime).toBeGreaterThanOrEqual(1.8);
       expect(firedDamage).toBe(12);
-      // Wave 1 rusher telegraph duration is 1.15s (within [1.1, 1.4])
+      // Wave 1 standard rusher telegraph duration is 1.15 * 0.90 = 1.035s (~1.0s)
       const elapsedTelegraph = fireTime - telegraphTime;
-      expect(elapsedTelegraph).toBeGreaterThanOrEqual(1.1);
+      expect(elapsedTelegraph).toBeGreaterThanOrEqual(1.0);
       expect(elapsedTelegraph).toBeLessThanOrEqual(1.45);
     } finally {
       randSpy.mockRestore();
@@ -412,5 +418,140 @@ describe('Gauntlet Rebalance & Enemy Fixes', () => {
     expect(duringFlinch.hitZone).toBe('head');
     expect(duringFlinch.point.z).toBeCloseTo(beforeHit.point.z, 3);
     em.dispose();
+  });
+
+  it('applies ZEN difficulty so enemies never telegraph or fire', () => {
+    const palette = createStubPalette();
+    const em = new EnemyManager(palette, createStubParticles());
+    const floor: ColliderBox = { minX: -40, minY: -1, minZ: -40, maxX: 40, maxY: 0, maxZ: 40 };
+
+    em.spawn({
+      position: { x: 0, y: 0, z: -12 },
+      yaw: 0,
+      archetype: 'rusher',
+      spawnGraceSec: 0,
+    });
+
+    let telegraphs = 0;
+    let shots = 0;
+    for (let i = 0; i < 120; i++) {
+      em.update(0.05, {
+        playerPos: { x: 0, y: 0, z: 0 },
+        playerEye: { x: 0, y: 1.65, z: 0 },
+        playerYaw: 0,
+        difficulty: 'zen',
+        boxes: [floor],
+        ramps: [],
+        raycastWorld: (o, d, maxDist, out) => raycastWorld(o, d, maxDist, [floor], [], out),
+        waveNumber: 1,
+        onTelegraph: () => telegraphs++,
+        onFire: () => shots++,
+      });
+    }
+
+    expect(telegraphs).toBe(0);
+    expect(shots).toBe(0);
+    expect(em.getSnapshots()[0].telegraphAlpha).toBe(0);
+    em.dispose();
+  });
+
+  it('scales telegraph speed and lethality across standard, hard, and extreme while enforcing Extreme max-3 cap and 0.8s grace', () => {
+    expect(DIFFICULTY_CONFIGS.extreme.maxAttackersWave1).toBe(2);
+    expect(DIFFICULTY_CONFIGS.extreme.maxAttackersLater).toBe(3);
+    expect(DIFFICULTY_CONFIGS.extreme.maxAttackersKillhouse).toBe(3);
+    expect(DIFFICULTY_CONFIGS.extreme.spawnGraceSec).toBeCloseTo(0.8, 6);
+
+    const runTier = (difficulty: DifficultyTier) => {
+      const em = new EnemyManager(createStubPalette(), createStubParticles());
+      const floor: ColliderBox = { minX: -40, minY: -1, minZ: -40, maxX: 40, maxY: 0, maxZ: 40 };
+      em.spawn({
+        position: { x: 0, y: 0, z: -15 },
+        yaw: 0,
+        archetype: 'rusher',
+        spawnGraceSec: DIFFICULTY_CONFIGS[difficulty].spawnGraceSec,
+      });
+
+      let t = 0;
+      let tTele = -1;
+      let tFire = -1;
+      let dmg = -1;
+      const randSpy = vi.spyOn(Math, 'random').mockReturnValue(0);
+      try {
+        for (let i = 0; i < 200; i++) {
+          t += 0.02;
+          em.update(0.02, {
+            playerPos: { x: 0, y: 0, z: 0 },
+            playerEye: { x: 0, y: 1.65, z: 0 },
+            playerYaw: 0,
+            difficulty,
+            boxes: [floor],
+            ramps: [],
+            raycastWorld: (o, d, maxDist, out) => raycastWorld(o, d, maxDist, [floor], [], out),
+            waveNumber: 1,
+            onTelegraph: () => {
+              if (tTele < 0) tTele = t;
+            },
+            onFire: (_s, _e, damage) => {
+              if (tFire < 0) {
+                tFire = t;
+                dmg = damage;
+              }
+            },
+          });
+          if (tFire >= 0) break;
+        }
+      } finally {
+        randSpy.mockRestore();
+        em.dispose();
+      }
+      return { telegraphDur: tFire - tTele, dmg, tTele };
+    };
+
+    const std = runTier('standard');
+    const hard = runTier('hard');
+    const ext = runTier('extreme');
+
+    expect(std.telegraphDur).toBeGreaterThan(hard.telegraphDur);
+    expect(hard.telegraphDur).toBeGreaterThan(ext.telegraphDur);
+    expect(ext.telegraphDur).toBeGreaterThanOrEqual(0.45);
+    expect(ext.telegraphDur).toBeLessThanOrEqual(0.56);
+    expect(ext.dmg).toBeGreaterThan(hard.dmg);
+    expect(hard.dmg).toBeGreaterThan(std.dmg);
+    expect(ext.tTele).toBeGreaterThanOrEqual(0.8);
+  });
+
+  it('generates deterministic yet distinct procedural Gauntlet arena layouts per seed', () => {
+    const palette = createStubPalette();
+    const a1 = generateGauntletArena(palette, 2026);
+    const a2 = generateGauntletArena(palette, 2026);
+    expect(a1.boxes).toEqual(a2.boxes);
+    expect(a1.ramps).toEqual(a2.ramps);
+    expect(a1.jumpPads).toEqual(a2.jumpPads);
+
+    const uniqueBoxLayouts = new Set<string>();
+    const uniqueRampLayouts = new Set<string>();
+    for (let i = 0; i < 12; i++) {
+      const seed = 2026 + i * 131;
+      const arena = generateGauntletArena(palette, seed);
+      uniqueBoxLayouts.add(JSON.stringify(arena.boxes));
+      uniqueRampLayouts.add(JSON.stringify(arena.ramps));
+
+      // Verify player spawn and all enemy spawns are clear of solid boxes
+      expect(
+        isClearOfSolidBoxes(
+          arena.playerSpawn.position.x,
+          arena.playerSpawn.position.y,
+          arena.playerSpawn.position.z,
+          arena.boxes,
+          0.35,
+        ),
+      ).toBe(true);
+      for (const sp of arena.enemySpawns) {
+        expect(isClearOfSolidBoxes(sp.position.x, sp.position.y, sp.position.z, arena.boxes, 0.3)).toBe(true);
+      }
+    }
+
+    expect(uniqueBoxLayouts.size).toBeGreaterThanOrEqual(4);
+    expect(uniqueRampLayouts.size).toBeGreaterThanOrEqual(2);
   });
 });

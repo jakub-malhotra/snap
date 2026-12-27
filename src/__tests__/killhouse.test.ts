@@ -4,6 +4,7 @@ import type { ColliderBox, MaterialPalette } from '../engine/types';
 import {
   generateKillhouse,
   nudgeToClearSpot,
+  verifyKillhouseWalkability,
   type KillhouseBeaconVisuals,
 } from '../modes/KillhouseMode';
 
@@ -89,6 +90,12 @@ describe('KillhouseMode - generateKillhouse', () => {
       for (const box of level.boxes) {
         expect(isInsideSolidBox(fz.center.x, fz.center.y, fz.center.z, box, 0.4)).toBe(false);
       }
+
+      // Every generated seed must have a walkable 3D path from playerSpawn to finishZone
+      expect(
+        verifyKillhouseWalkability(level),
+        `seed ${seed} failed walkability BFS`,
+      ).toBe(true);
     }
   });
 
@@ -104,12 +111,22 @@ describe('KillhouseMode - generateKillhouse', () => {
     expect(a.finishZone).toEqual(b.finishZone);
   });
 
-  it('varies layouts across different seeds', () => {
+  it('varies room topology, wall geometry, finish zones, and cover across different seeds', () => {
     const palette = createStubPalette();
     const a = generateKillhouse(palette, 1001);
     const b = generateKillhouse(palette, 2002);
+    const c = generateKillhouse(palette, 3003);
 
     expect(a.enemySpawns).not.toEqual(b.enemySpawns);
+    expect(a.boxes).not.toEqual(b.boxes);
+    expect(b.boxes).not.toEqual(c.boxes);
+    expect(a.finishZone).not.toEqual(b.finishZone);
+
+    // At least one of these seeds should include verticality (ramps or raised platforms)
+    const anyVerticality = [a, b, c].some(
+      (lvl) => lvl.ramps.length > 0 || lvl.boxes.some((box) => box.maxY > 0.1 && box.maxY <= 0.7),
+    );
+    expect(anyVerticality).toBe(true);
   });
 
   it('marks transient finish beacon meshes with userData.disposeMaterial = true', () => {

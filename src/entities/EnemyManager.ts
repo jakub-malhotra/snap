@@ -1,16 +1,18 @@
 import * as THREE from 'three';
 import { resolvePlayerMovement, type MoveResult } from '../engine/Physics';
-import type {
-  ColliderBox,
-  ColliderRamp,
-  EnemyArchetype,
-  EnemySnapshot,
-  EnemySpawnPoint,
-  HitResult,
-  HitZone,
-  IParticleSystem,
-  MaterialPalette,
-  Vec3Like,
+import {
+  DIFFICULTY_CONFIGS,
+  type ColliderBox,
+  type ColliderRamp,
+  type DifficultyTier,
+  type EnemyArchetype,
+  type EnemySnapshot,
+  type EnemySpawnPoint,
+  type HitResult,
+  type HitZone,
+  type IParticleSystem,
+  type MaterialPalette,
+  type Vec3Like,
 } from '../engine/types';
 
 type EnemyAIState = 'idle' | 'alert' | 'telegraph' | 'fire' | 'recover';
@@ -115,6 +117,7 @@ export interface EnemyUpdateContext {
   playerSliding?: boolean;
   playerGrounded?: boolean;
   maxConcurrentAttackers?: number;
+  difficulty?: DifficultyTier;
   boxes: ColliderBox[];
   ramps: ColliderRamp[];
   raycastWorld: WorldRaycastFn;
@@ -137,8 +140,6 @@ const ENEMY_RADIUS = 0.36;
 const ENEMY_HEIGHT = 1.75;
 const ENEMY_GRAVITY = 21.0;
 const PLAYER_HIT_CAPSULE_RADIUS = 0.36;
-const TELEGRAPH_STAGGER_SEC = 0.40;
-const MIN_TELEGRAPH_FLOOR_SEC = 0.70;
 
 export class EnemyManager {
   public readonly group: THREE.Group;
@@ -651,10 +652,16 @@ export class EnemyManager {
   public update(dt: number, ctx: EnemyUpdateContext): void {
     const safeDt = Math.max(0, Math.min(0.1, dt));
     const wave = Math.max(1, ctx.waveNumber ?? 1);
-    // Gentle wave scaling: early waves give generous telegraphing; floor strictly at 0.70s
+    const diff = DIFFICULTY_CONFIGS[ctx.difficulty ?? 'standard'];
+    // Gentle wave scaling: early waves give generous telegraphing; floor set by active difficulty
     const telegraphScale = Math.max(0.5, 1 - (wave - 1) * 0.045);
     const speedScale = Math.min(1.28, 1 + (wave - 1) * 0.035);
-    const maxAttackers = Math.max(1, ctx.maxConcurrentAttackers ?? (wave <= 1 ? 1 : 2));
+    const maxAttackers =
+      ctx.maxConcurrentAttackers !== undefined
+        ? Math.max(0, ctx.maxConcurrentAttackers)
+        : wave <= 1
+          ? diff.maxAttackersWave1
+          : diff.maxAttackersLater;
 
     if (this.telegraphStaggerTimer > 0) {
       this.telegraphStaggerTimer = Math.max(0, this.telegraphStaggerTimer - safeDt);
@@ -712,6 +719,17 @@ export class EnemyManager {
       // AI state transitions
       let moveVx = 0;
       let moveVz = 0;
+
+      // ZEN mode: enemies never telegraph, show lasers, or shoot back
+      if (!diff.enemiesShoot && (e.state === 'telegraph' || e.state === 'fire' || e.state === 'recover')) {
+        if (e.state === 'telegraph' || e.state === 'fire') {
+          activeAttackers = Math.max(0, activeAttackers - 1);
+        }
+        e.state = 'alert';
+        e.stateTimer = 0;
+        e.telegraphAlpha = 0;
+        e.shotsFiredAtTarget = 0;
+      }
 
       if (e.state === 'idle') {
         e.telegraphAlpha = Math.max(0, e.telegraphAlpha - safeDt * 6);
@@ -776,8 +794,10 @@ export class EnemyManager {
           }
         }
 
-        const readyTime = e.archetype === 'sentinel' ? 0.42 : e.archetype === 'rusher' ? 0.45 : 0.50;
+        const baseReady = e.archetype === 'sentinel' ? 0.42 : e.archetype === 'rusher' ? 0.45 : 0.50;
+        const readyTime = baseReady * diff.readyTimeMultiplier;
         if (
+          diff.enemiesShoot &&
           hasLos &&
           e.spawnGraceTimer <= 0 &&
           e.stateTimer >= readyTime &&
@@ -788,11 +808,11 @@ export class EnemyManager {
           e.stateTimer = 0;
           e.losLostTimer = 0;
           e.telegraphDuration = Math.max(
-            MIN_TELEGRAPH_FLOOR_SEC,
-            stats.telegraphDuration * telegraphScale,
+            diff.telegraphFloorSec,
+            stats.telegraphDuration * diff.telegraphMultiplier * telegraphScale,
           );
           activeAttackers++;
-          this.telegraphStaggerTimer = TELEGRAPH_STAGGER_SEC;
+          this.telegraphStaggerTimer = diff.telegraphStaggerSec;
           ctx.onTelegraph?.(pan);
         }
       } else if (e.state === 'telegraph') {
@@ -852,9 +872,10 @@ export class EnemyManager {
             ctx.raycastWorld,
           );
 
-        if (muzzleLos) {
-          // Genuine angular inaccuracy: base spread + first-shot acquisition penalty + movement/evasion spread
-          const firstShotPenalty = e.shotsFiredAtTarget === 0 ? 0.045 : 0;
+        if (muzzleLos && diff.enemiesShoot) {
+          // Difficulty-scaled angular inaccuracy: base spread + first-shot penalty + movement/evasion spread
+          const firstShotPenalty =
+            e.shotsFiredAtTarget === 0 ? 0.045 * diff.firstShotSpreadMultiplier : 0;
           const moveSpeed = Math.max(0, ctx.playerSpeed ?? 0);
           const strafeSpread = moveSpeed > 1.2 ? Math.min(1, moveSpeed / 7.0) * 0.045 : 0;
           let evasionSpread = 0;
@@ -863,8 +884,10 @@ export class EnemyManager {
           else if (ctx.playerSprinting) evasionSpread += 0.035;
           const spreadRad = Math.min(
             0.16,
-            stats.baseSpreadRad + firstShotPenalty + strafeSpread + evasionSpread,
+            (stats.baseSpreadRad + strafeSpread + evasionSpread) * diff.spreadMultiplier +
+              firstShotPenalty,
           );
+          const hitDamage = Math.max(1, Math.round(stats.damage * diff.damageMultiplier));
           e.shotsFiredAtTarget += 1;
 
           let sdx = mnx;
@@ -873,7 +896,7 @@ export class EnemyManager {
           let endX = targetX;
           let endY = targetY;
           let endZ = targetZ;
-          let dealtDamage = stats.damage;
+          let dealtDamage = hitDamage;
 
           if (spreadRad > 0) {
             // Orthonormal basis around aim direction
@@ -940,7 +963,7 @@ export class EnemyManager {
               endX = muzzle.x + sdx * hitT;
               endY = muzzle.y + sdy * hitT;
               endZ = muzzle.z + sdz * hitT;
-              dealtDamage = stats.damage;
+              dealtDamage = hitDamage;
             } else {
               endX = muzzle.x + sdx * traceDist;
               endY = muzzle.y + sdy * traceDist;
@@ -983,7 +1006,7 @@ export class EnemyManager {
           moveVz = nx * e.peekDir * speed + nz * speed * 0.25;
         }
 
-        if (e.stateTimer >= stats.recoverDuration) {
+        if (e.stateTimer >= stats.recoverDuration * diff.recoverMultiplier) {
           e.state = 'alert';
           e.stateTimer = 0;
           e.peekDir = -e.peekDir;

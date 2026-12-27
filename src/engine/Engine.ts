@@ -14,14 +14,19 @@ import { raycastWorld } from './Physics';
 import { PlayerController, type PlayerCameraBasis } from './PlayerController';
 import {
   DEFAULT_RECORDS,
+  DIFFICULTY_CONFIGS,
+  DIFFICULTY_TIERS,
   FOV_MAX,
   FOV_MIN,
   RECORDS_STORAGE_KEY,
   type AppScreen,
+  type DifficultyTier,
   type GameMode,
+  type GauntletRecord,
   type HitResult,
   type HudState,
   type IWeaponStateSnapshot,
+  type KillhouseRecord,
   type LevelGeometryData,
   type MaterialPalette,
   type PersonalBests,
@@ -38,6 +43,7 @@ const REPLAY_TICK_DT = 1 / 60;
 const MAX_FRAME_DT = 0.05;
 const MAX_SHOT_DIST = 180;
 const KILLHOUSE_SEED_BASE = 1337;
+const GAUNTLET_SEED_BASE = 2026;
 
 const SUN_DIR = new THREE.Vector3(0.48, 0.72, 0.5).normalize();
 
@@ -92,6 +98,36 @@ function loadRecords(): PersonalBests {
       return { ...DEFAULT_RECORDS };
     }
     const parsed = JSON.parse(raw) as Partial<PersonalBests>;
+    const killhouseByDifficulty: Partial<Record<DifficultyTier, KillhouseRecord>> = {};
+    const gauntletByDifficulty: Partial<Record<DifficultyTier, GauntletRecord>> = {};
+
+    if (parsed.killhouseByDifficulty && typeof parsed.killhouseByDifficulty === 'object') {
+      for (const tier of DIFFICULTY_TIERS) {
+        const rec = parsed.killhouseByDifficulty[tier];
+        if (rec && typeof rec.sec === 'number' && Number.isFinite(rec.sec) && rec.sec > 0) {
+          killhouseByDifficulty[tier] = {
+            sec: rec.sec,
+            seed: typeof rec.seed === 'number' && Number.isFinite(rec.seed) ? Math.floor(rec.seed) : null,
+          };
+        }
+      }
+    }
+    if (parsed.gauntletByDifficulty && typeof parsed.gauntletByDifficulty === 'object') {
+      for (const tier of DIFFICULTY_TIERS) {
+        const rec = parsed.gauntletByDifficulty[tier];
+        if (rec && typeof rec.wave === 'number' && Number.isFinite(rec.wave) && rec.wave >= 0) {
+          gauntletByDifficulty[tier] = {
+            wave: Math.floor(rec.wave),
+            kills:
+              typeof rec.kills === 'number' && Number.isFinite(rec.kills) && rec.kills >= 0
+                ? Math.floor(rec.kills)
+                : 0,
+            seed: typeof rec.seed === 'number' && Number.isFinite(rec.seed) ? Math.floor(rec.seed) : null,
+          };
+        }
+      }
+    }
+
     return {
       killhouseBestSec:
         typeof parsed.killhouseBestSec === 'number' &&
@@ -116,6 +152,8 @@ function loadRecords(): PersonalBests {
         parsed.gauntletBestKills >= 0
           ? Math.floor(parsed.gauntletBestKills)
           : 0,
+      killhouseByDifficulty,
+      gauntletByDifficulty,
     };
   } catch {
     return { ...DEFAULT_RECORDS };
@@ -187,6 +225,8 @@ export class Engine {
   private screen: AppScreen = 'menu';
   private mode: GameMode = 'gauntlet';
   private killhouseRunCount = 0;
+  private gauntletRunCount = 0;
+  private currentSeed = KILLHOUSE_SEED_BASE;
   private currentKillhouseSeed = KILLHOUSE_SEED_BASE;
 
   private rafId: number | null = null;
@@ -241,6 +281,8 @@ export class Engine {
   };
   private readonly scratchHud: HudState = {
     mode: 'gauntlet',
+    difficulty: 'standard',
+    seed: GAUNTLET_SEED_BASE,
     timerSec: 0,
     timerRunning: false,
     targetsRemaining: 0,
@@ -374,6 +416,10 @@ export class Engine {
           this.audio.init();
           this.startMode(this.mode);
         },
+        onRestartSameSeed: () => {
+          this.audio.init();
+          this.startMode(this.mode, this.currentSeed);
+        },
         onReturnToMenu: () => {
           this.returnToMenu();
         },
@@ -388,6 +434,9 @@ export class Engine {
           const next = this.input.updateSettings(partial);
           this.audio.setVolume(next.volume);
           this.ui.updateSettings(next);
+          if (partial.difficulty !== undefined) {
+            this.ui.updateRecords(this.records);
+          }
           if (this.screen === 'playing') {
             this.worldCamera.fov = clamp(next.fov, FOV_MIN, FOV_MAX);
             this.worldCamera.updateProjectionMatrix();
@@ -459,7 +508,7 @@ export class Engine {
     this.worldSun.shadow.camera.updateProjectionMatrix();
   }
 
-  public startMode(mode: GameMode): void {
+  public startMode(mode: GameMode, overrideSeed?: number): void {
     this.mode = mode;
     this.debugAdsOverride = null;
     this.hitmarkerAlpha = 0;
@@ -477,14 +526,21 @@ export class Engine {
     this.particles.reset();
     this.enemyManager.clear();
 
+    const diff = DIFFICULTY_CONFIGS[this.input.getSettingsReadonly().difficulty];
     const weaponId: WeaponId = mode === 'killhouse' ? 'carbine' : 'sniper';
     this.weaponSystem.reset(weaponId);
     this.weaponModels.setWeapon(weaponId);
     this.replayPrevWeaponId = weaponId;
 
     if (mode === 'killhouse') {
-      const seed = KILLHOUSE_SEED_BASE + this.killhouseRunCount * 97;
-      this.killhouseRunCount += 1;
+      const seed =
+        overrideSeed !== undefined
+          ? overrideSeed
+          : KILLHOUSE_SEED_BASE + this.killhouseRunCount * 97;
+      if (overrideSeed === undefined) {
+        this.killhouseRunCount += 1;
+      }
+      this.currentSeed = seed;
       this.currentKillhouseSeed = seed;
       const level = generateKillhouse(this.palette, seed);
       this.loadLevel(level);
@@ -493,7 +549,15 @@ export class Engine {
       this.killhouseCtrl.reset(level);
       this.waveDirector.reset();
     } else {
-      const level = generateGauntletArena(this.palette);
+      const seed =
+        overrideSeed !== undefined
+          ? overrideSeed
+          : GAUNTLET_SEED_BASE + this.gauntletRunCount * 131;
+      if (overrideSeed === undefined) {
+        this.gauntletRunCount += 1;
+      }
+      this.currentSeed = seed;
+      const level = generateGauntletArena(this.palette, seed);
       this.loadLevel(level);
       this.player.reset(level.playerSpawn, 'gauntlet');
       this.killhouseCtrl.reset(level);
@@ -514,10 +578,11 @@ export class Engine {
             this.audio.playWaveChime();
           },
           onHealPlayer: () => {
-            this.player.heal(35);
+            this.player.heal(diff.waveClearHealHp);
           },
         },
         level.boxes,
+        diff.spawnGraceSec,
       );
     }
 
@@ -625,45 +690,69 @@ export class Engine {
   }
 
   private finishRun(victory: boolean): void {
+    const diff = DIFFICULTY_CONFIGS[this.input.getSettingsReadonly().difficulty];
     let isNewBest = false;
+
     if (this.mode === 'killhouse' && victory) {
       const timeSec = this.killhouseCtrl.timerSec;
-      if (
-        this.records.killhouseBestSec === null ||
-        timeSec < this.records.killhouseBestSec
-      ) {
+      const byDiff = { ...(this.records.killhouseByDifficulty ?? {}) };
+      const prevDiffBest = byDiff[diff.id];
+      if (!prevDiffBest || timeSec < prevDiffBest.sec) {
+        byDiff[diff.id] = { sec: timeSec, seed: this.currentKillhouseSeed };
+        isNewBest = true;
+      }
+      const updateLegacy =
+        diff.id !== 'zen' &&
+        (this.records.killhouseBestSec === null || timeSec < this.records.killhouseBestSec);
+
+      if (isNewBest || updateLegacy) {
         this.records = {
           ...this.records,
-          killhouseBestSec: timeSec,
-          killhouseBestSeed: this.currentKillhouseSeed,
+          killhouseBestSec: updateLegacy ? timeSec : this.records.killhouseBestSec,
+          killhouseBestSeed: updateLegacy ? this.currentKillhouseSeed : this.records.killhouseBestSeed,
+          killhouseByDifficulty: byDiff,
         };
         saveRecords(this.records);
         this.ui.updateRecords(this.records);
-        isNewBest = true;
       }
     } else if (this.mode === 'gauntlet') {
       const wave = this.waveDirector.wave;
+      const byDiff = { ...(this.records.gauntletByDifficulty ?? {}) };
+      const prevDiffBest = byDiff[diff.id];
       if (
-        wave > this.records.gauntletBestWave ||
-        (wave === this.records.gauntletBestWave &&
-          this.kills > this.records.gauntletBestKills)
+        !prevDiffBest ||
+        wave > prevDiffBest.wave ||
+        (wave === prevDiffBest.wave && this.kills > prevDiffBest.kills)
       ) {
+        byDiff[diff.id] = { wave, kills: this.kills, seed: this.currentSeed };
+        isNewBest = true;
+      }
+      const updateLegacy =
+        diff.id !== 'zen' &&
+        (wave > this.records.gauntletBestWave ||
+          (wave === this.records.gauntletBestWave && this.kills > this.records.gauntletBestKills));
+
+      if (isNewBest || updateLegacy) {
         this.records = {
           ...this.records,
-          gauntletBestWave: Math.max(wave, this.records.gauntletBestWave),
-          gauntletBestKills:
-            wave > this.records.gauntletBestWave
+          gauntletBestWave: updateLegacy
+            ? Math.max(wave, this.records.gauntletBestWave)
+            : this.records.gauntletBestWave,
+          gauntletBestKills: updateLegacy
+            ? wave > this.records.gauntletBestWave
               ? this.kills
-              : Math.max(this.kills, this.records.gauntletBestKills),
+              : Math.max(this.kills, this.records.gauntletBestKills)
+            : this.records.gauntletBestKills,
+          gauntletByDifficulty: byDiff,
         };
         saveRecords(this.records);
         this.ui.updateRecords(this.records);
-        isNewBest = true;
       }
     }
 
     this.lastRunStats = {
       mode: this.mode,
+      difficulty: diff.id,
       timeSec: this.mode === 'killhouse' ? this.killhouseCtrl.timerSec : this.runTimeSec,
       wave: this.mode === 'gauntlet' ? this.waveDirector.wave : 1,
       kills: this.kills,
@@ -672,7 +761,7 @@ export class Engine {
       shotsHit: this.shotsHit,
       victory,
       isNewBest,
-      seed: this.mode === 'killhouse' ? this.currentKillhouseSeed : undefined,
+      seed: this.currentSeed,
     };
 
     this.input.exitPointerLock();
@@ -782,6 +871,7 @@ export class Engine {
     const eye = this.player.getEyePosition(this.scratchEye);
     const playerPos = this.player.getPosition(this.scratchPos);
     const playerEuler = this.player.getViewEuler(this.scratchEuler);
+    const diff = DIFFICULTY_CONFIGS[this.input.getSettingsReadonly().difficulty];
 
     this.enemyManager.update(dt, {
       playerPos,
@@ -791,8 +881,13 @@ export class Engine {
       playerSprinting: this.player.isSprinting(),
       playerSliding: this.player.isSliding(),
       playerGrounded: this.player.isGrounded(),
+      difficulty: diff.id,
       maxConcurrentAttackers:
-        this.mode === 'gauntlet' ? (this.waveDirector.wave <= 1 ? 1 : 2) : 2,
+        this.mode === 'gauntlet'
+          ? this.waveDirector.wave <= 1
+            ? diff.maxAttackersWave1
+            : diff.maxAttackersLater
+          : diff.maxAttackersKillhouse,
       boxes: level.boxes,
       ramps: level.ramps,
       raycastWorld: (o, d, maxDist, out) =>
@@ -817,7 +912,7 @@ export class Engine {
           cue: 'enemyShot',
         });
         if (damage > 0) {
-          this.player.takeDamage(damage, sourcePos);
+          this.player.takeDamage(damage, sourcePos, diff.postHitGraceSec);
         }
       },
     });
@@ -848,10 +943,11 @@ export class Engine {
             this.audio.playWaveChime();
           },
           onHealPlayer: () => {
-            this.player.heal(35);
+            this.player.heal(diff.waveClearHealHp);
           },
         },
         level.boxes,
+        diff.spawnGraceSec,
       );
     }
 
@@ -998,9 +1094,10 @@ export class Engine {
         this.kills += 1;
         if (res.isHeadshot) {
           this.headshots += 1;
-          // Gauntlet flow-state sustain: +15 HP on headshot kill
+          // Gauntlet flow-state sustain scaled by active difficulty
           if (this.mode === 'gauntlet') {
-            this.player.heal(15);
+            const diff = DIFFICULTY_CONFIGS[this.input.getSettingsReadonly().difficulty];
+            this.player.heal(diff.headshotHealHp);
           }
         }
         this.replay.markKill(this.runTimeSec);
@@ -1160,6 +1257,8 @@ export class Engine {
 
     const hud = this.scratchHud;
     hud.mode = this.mode;
+    hud.difficulty = this.input.getSettingsReadonly().difficulty;
+    hud.seed = this.currentSeed;
     hud.timerSec = this.mode === 'killhouse' ? this.killhouseCtrl.timerSec : this.runTimeSec;
     hud.timerRunning = this.mode === 'killhouse' ? this.killhouseCtrl.timerRunning : true;
     hud.targetsRemaining =

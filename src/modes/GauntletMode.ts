@@ -8,6 +8,10 @@ import type {
   MaterialPalette,
   Vec3Like,
 } from '../engine/types';
+import { createBrutalistRampMesh, createSeededRng, nudgeToClearSpot } from './KillhouseMode';
+
+type CourtyardPreset = 'cloister' | 'monolith_cross' | 'sunken_plaza' | 'twin_bastions';
+type BridgePreset = 'open_ring' | 'north_south_bridge' | 'east_west_bridge' | 'cross_catwalk';
 
 export interface GauntletWaveCallbacks {
   onSpawnWave: (spawns: EnemySpawnPoint[]) => void;
@@ -31,98 +35,37 @@ function yawToward(from: Vec3Like, to: Vec3Like): number {
   return Math.atan2(-dx, -dz);
 }
 
-/** Builds a solid closed brutalist ramp wedge mesh matching `ColliderRamp` elevation exactly. */
-function createRampMesh(ramp: ColliderRamp, material: THREE.Material): THREE.Mesh {
-  const { minX, maxX, minZ, maxZ, lowY, highY, direction } = ramp;
-
-  // Determine Y at each of the 4 XZ corners
-  const yAt = (x: number, z: number): number => {
-    switch (direction) {
-      case '+x':
-        return x >= maxX - 1e-4 ? highY : lowY;
-      case '-x':
-        return x <= minX + 1e-4 ? highY : lowY;
-      case '+z':
-        return z >= maxZ - 1e-4 ? highY : lowY;
-      case '-z':
-        return z <= minZ + 1e-4 ? highY : lowY;
-    }
-  };
-
-  // Corners on top (0..3) and bottom (4..7)
-  const p00t = [minX, yAt(minX, minZ), minZ];
-  const p10t = [maxX, yAt(maxX, minZ), minZ];
-  const p11t = [maxX, yAt(maxX, maxZ), maxZ];
-  const p01t = [minX, yAt(minX, maxZ), maxZ];
-
-  const baseY = lowY - 0.02;
-  const p00b = [minX, baseY, minZ];
-  const p10b = [maxX, baseY, minZ];
-  const p11b = [maxX, baseY, maxZ];
-  const p01b = [minX, baseY, maxZ];
-
-  const positions: number[] = [];
-  const uvs: number[] = [];
-
-  const pushTri = (a: number[], b: number[], c: number[]) => {
-    positions.push(a[0], a[1], a[2], b[0], b[1], b[2], c[0], c[1], c[2]);
-    uvs.push(
-      (a[0] + a[2]) * 0.2,
-      (a[1] + a[2]) * 0.2,
-      (b[0] + b[2]) * 0.2,
-      (b[1] + b[2]) * 0.2,
-      (c[0] + c[2]) * 0.2,
-      (c[1] + c[2]) * 0.2,
-    );
-  };
-
-  // Top sloped quad (CCW viewed from above +Y)
-  pushTri(p00t, p01t, p11t);
-  pushTri(p00t, p11t, p10t);
-
-  // Bottom face (CCW viewed from below -Y)
-  pushTri(p00b, p10b, p11b);
-  pushTri(p00b, p11b, p01b);
-
-  // North side (-Z face: minZ)
-  pushTri(p00b, p00t, p10t);
-  pushTri(p00b, p10t, p10b);
-
-  // South side (+Z face: maxZ)
-  pushTri(p11b, p11t, p01t);
-  pushTri(p11b, p01t, p01b);
-
-  // West side (-X face: minX)
-  pushTri(p01b, p01t, p00t);
-  pushTri(p01b, p00t, p00b);
-
-  // East side (+X face: maxX)
-  pushTri(p10b, p10t, p11t);
-  pushTri(p10b, p11t, p11b);
-
-  const geom = new THREE.BufferGeometry();
-  geom.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
-  geom.setAttribute('uv', new THREE.Float32BufferAttribute(uvs, 2));
-  geom.computeVertexNormals();
-
-  const mesh = new THREE.Mesh(geom, material);
-  mesh.castShadow = true;
-  mesh.receiveShadow = true;
-  return mesh;
-}
-
 /**
- * Generates the 48m x 48m multi-level minimalist brutalist Gauntlet arena.
- * Features a sunlit monolith courtyard, 4 wide concrete ramps, 4.0m elevated perimeter mezzanine,
- * 4 corner shader jump pads, and 16 balanced flank/marksman spawn points.
+ * Generates a seeded 48m x 48m multi-level minimalist brutalist Gauntlet arena.
+ * Varies courtyard monument/cover preset, upper mezzanine bridge/catwalk layout,
+ * ramp pinwheel orientation, jump-pad positions, and column spacing per seed.
  */
-export function generateGauntletArena(palette: MaterialPalette): LevelGeometryData {
+export function generateGauntletArena(palette: MaterialPalette, seed = 2026): LevelGeometryData {
+  const rng = createSeededRng(seed);
   const group = new THREE.Group();
   group.name = 'gauntlet_arena';
 
   const boxes: ColliderBox[] = [];
   const ramps: ColliderRamp[] = [];
   const jumpPads: JumpPad[] = [];
+
+  const courtyardPresets: CourtyardPreset[] = [
+    'cloister',
+    'monolith_cross',
+    'sunken_plaza',
+    'twin_bastions',
+  ];
+  const bridgePresets: BridgePreset[] = [
+    'open_ring',
+    'north_south_bridge',
+    'east_west_bridge',
+    'cross_catwalk',
+  ];
+  const courtyardPreset = courtyardPresets[Math.floor(rng() * courtyardPresets.length)];
+  const bridgePreset = bridgePresets[Math.floor(rng() * bridgePresets.length)];
+  const clockwiseRamps = rng() < 0.5;
+  const cardinalPads = rng() < 0.4;
+  const colJitter = (rng() - 0.5) * 2.0;
 
   const addVisualBox = (
     minX: number,
@@ -186,10 +129,21 @@ export function generateGauntletArena(palette: MaterialPalette): LevelGeometryDa
   addVisualBox(-3.0, 0.005, -2.8, -2.8, 0.015, 2.8, palette.ochre, false);
   addVisualBox(2.8, 0.005, -2.8, 3.0, 0.015, 2.8, palette.ochre, false);
 
-  // Subtle floor sprint guide lines linking center toward the 4 corner jump pads
-  for (const sx of [-1, 1]) {
-    for (const sz of [-1, 1]) {
-      addVisualBox(sx * 12.8 - 1.9, 0.005, sz * 12.8 - 1.9, sx * 12.8 + 1.9, 0.012, sz * 12.8 + 1.9, palette.slate, false);
+  // Subtle floor sprint guide lines linking center toward jump pads
+  if (!cardinalPads) {
+    for (const sx of [-1, 1]) {
+      for (const sz of [-1, 1]) {
+        addVisualBox(sx * 12.8 - 1.9, 0.005, sz * 12.8 - 1.9, sx * 12.8 + 1.9, 0.012, sz * 12.8 + 1.9, palette.slate, false);
+      }
+    }
+  } else {
+    for (const [gx, gz] of [
+      [0, -14.2],
+      [0, 14.2],
+      [-14.2, 0],
+      [14.2, 0],
+    ]) {
+      addVisualBox(gx - 1.9, 0.005, gz - 1.9, gx + 1.9, 0.012, gz + 1.9, palette.slate, false);
     }
   }
 
@@ -237,30 +191,70 @@ export function generateGauntletArena(palette: MaterialPalette): LevelGeometryDa
   addBox(-24, deckMinY, -16, -19.5, MEZZ_Y, 16, 'concrete'); // West
   addBox(19.5, deckMinY, -16, 24, MEZZ_Y, 16, 'concrete'); // East
 
-  // Underside structural support columns flanking the walkways (leaves all flank spawn lanes wide open)
+  // Underside structural support columns flanking the walkways (seeded spacing)
+  const colOff = 5.2 + colJitter;
   const colPositions: Array<[number, number]> = [
     [-16.45, -16.45],
     [16.45, -16.45],
     [16.45, 16.45],
     [-16.45, 16.45],
-    [-5.2, -19.95],
-    [5.2, -19.95],
-    [-5.2, 19.95],
-    [5.2, 19.95],
-    [-19.95, -5.2],
-    [-19.95, 5.2],
-    [19.95, -5.2],
-    [19.95, 5.2],
+    [-colOff, -19.95],
+    [colOff, -19.95],
+    [-colOff, 19.95],
+    [colOff, 19.95],
+    [-19.95, -colOff],
+    [-19.95, colOff],
+    [19.95, -colOff],
+    [19.95, colOff],
   ];
   for (const [cx, cz] of colPositions) {
     addBox(cx - 0.42, 0, cz - 0.42, cx + 0.42, deckMinY, cz + 0.42, 'slate');
   }
 
-  // Minimalist brutalist waist-high shooting parapets along mezzanine walkways (wide sightline gaps)
-  addBox(-4.2, MEZZ_Y, -19.9, 4.2, MEZZ_Y + 0.95, -19.5, 'cover'); // North center parapet
-  addBox(-4.2, MEZZ_Y, 19.5, 4.2, MEZZ_Y + 0.95, 19.9, 'cover'); // South center parapet
-  addBox(-19.9, MEZZ_Y, -4.2, -19.5, MEZZ_Y + 0.95, 4.2, 'cover'); // West center parapet
-  addBox(19.5, MEZZ_Y, -4.2, 19.9, MEZZ_Y + 0.95, 4.2, 'cover'); // East center parapet
+  // Upper mezzanine bridge / catwalk preset (open openings when bridges connect)
+  const hasNSBridge = bridgePreset === 'north_south_bridge' || bridgePreset === 'cross_catwalk';
+  const hasEWBridge = bridgePreset === 'east_west_bridge' || bridgePreset === 'cross_catwalk';
+
+  if (hasNSBridge) {
+    const bw = bridgePreset === 'cross_catwalk' ? 1.8 : 2.1;
+    addBox(-bw, deckMinY, -19.5, bw, MEZZ_Y, 19.5, 'concrete');
+    addVisualBox(-bw, MEZZ_Y + 0.005, -19.5, -bw + 0.16, MEZZ_Y + 0.02, 19.5, palette.ochre, false);
+    addVisualBox(bw - 0.16, MEZZ_Y + 0.005, -19.5, bw, MEZZ_Y + 0.02, 19.5, palette.ochre, false);
+    // Low side peek covers halfway along N-S bridge
+    addBox(-bw, MEZZ_Y, -9.8, -bw + 0.35, MEZZ_Y + 0.9, -7.2, 'cover');
+    addBox(bw - 0.35, MEZZ_Y, 7.2, bw, MEZZ_Y + 0.9, 9.8, 'cover');
+  }
+  if (hasEWBridge) {
+    const bw = bridgePreset === 'cross_catwalk' ? 1.8 : 2.1;
+    addBox(-19.5, deckMinY, -bw, 19.5, MEZZ_Y, bw, 'concrete');
+    addVisualBox(-19.5, MEZZ_Y + 0.005, -bw, 19.5, MEZZ_Y + 0.02, -bw + 0.16, palette.ochre, false);
+    addVisualBox(-19.5, MEZZ_Y + 0.005, bw - 0.16, 19.5, MEZZ_Y + 0.02, bw, palette.ochre, false);
+    addBox(-9.8, MEZZ_Y, bw - 0.35, -7.2, MEZZ_Y + 0.9, bw, 'cover');
+    addBox(7.2, MEZZ_Y, -bw, 9.8, MEZZ_Y + 0.9, -bw + 0.35, 'cover');
+  }
+  if (bridgePreset === 'cross_catwalk') {
+    addBox(-3.0, deckMinY, -3.0, 3.0, MEZZ_Y, 3.0, 'concrete');
+  }
+
+  // Minimalist brutalist waist-high shooting parapets (split cleanly where bridges connect)
+  if (!hasNSBridge) {
+    addBox(-4.2, MEZZ_Y, -19.9, 4.2, MEZZ_Y + 0.95, -19.5, 'cover'); // North center parapet
+    addBox(-4.2, MEZZ_Y, 19.5, 4.2, MEZZ_Y + 0.95, 19.9, 'cover'); // South center parapet
+  } else {
+    addBox(-7.8, MEZZ_Y, -19.9, -3.2, MEZZ_Y + 0.95, -19.5, 'cover');
+    addBox(3.2, MEZZ_Y, -19.9, 7.8, MEZZ_Y + 0.95, -19.5, 'cover');
+    addBox(-7.8, MEZZ_Y, 19.5, -3.2, MEZZ_Y + 0.95, 19.9, 'cover');
+    addBox(3.2, MEZZ_Y, 19.5, 7.8, MEZZ_Y + 0.95, 19.9, 'cover');
+  }
+  if (!hasEWBridge) {
+    addBox(-19.9, MEZZ_Y, -4.2, -19.5, MEZZ_Y + 0.95, 4.2, 'cover'); // West center parapet
+    addBox(19.5, MEZZ_Y, -4.2, 19.9, MEZZ_Y + 0.95, 4.2, 'cover'); // East center parapet
+  } else {
+    addBox(-19.9, MEZZ_Y, -7.8, -19.5, MEZZ_Y + 0.95, -3.2, 'cover');
+    addBox(-19.9, MEZZ_Y, 3.2, -19.5, MEZZ_Y + 0.95, 7.8, 'cover');
+    addBox(19.5, MEZZ_Y, -7.8, 19.9, MEZZ_Y + 0.95, -3.2, 'cover');
+    addBox(19.5, MEZZ_Y, 3.2, 19.9, MEZZ_Y + 0.95, 7.8, 'cover');
+  }
 
   // Minimalist overhead brutalist pergola frames along outer walls above corner decks (keeps ramps & perches clear)
   for (const sx of [-1, 1]) {
@@ -275,23 +269,33 @@ export function generateGauntletArena(palette: MaterialPalette): LevelGeometryDa
   }
 
   // =========================================================================
-  // 4. 4 Wide Smooth Concrete Ramps (Pinwheel rotational symmetry)
-  //    Rise 4.0m / Run 11.0m (~20° slope), Width 3.5m — flush into corner decks
+  // 4. 4 Wide Smooth Concrete Ramps (Clockwise or Counter-Clockwise Pinwheel)
   // =========================================================================
-  const rampDefs: ColliderRamp[] = [
-    // NW Ramp: climbs -X onto NW corner deck (x = -16)
-    { minX: -16.0, maxX: -5.0, minZ: -19.5, maxZ: -16.0, lowY: 0, highY: MEZZ_Y, direction: '-x' },
-    // NE Ramp: climbs -Z onto NE corner deck (z = -16)
-    { minX: 16.0, maxX: 19.5, minZ: -16.0, maxZ: -5.0, lowY: 0, highY: MEZZ_Y, direction: '-z' },
-    // SE Ramp: climbs +X onto SE corner deck (x = 16)
-    { minX: 5.0, maxX: 16.0, minZ: 16.0, maxZ: 19.5, lowY: 0, highY: MEZZ_Y, direction: '+x' },
-    // SW Ramp: climbs +Z onto SW corner deck (z = 16)
-    { minX: -19.5, maxX: -16.0, minZ: 5.0, maxZ: 16.0, lowY: 0, highY: MEZZ_Y, direction: '+z' },
-  ];
+  const rampDefs: ColliderRamp[] = clockwiseRamps
+    ? [
+        // NW Ramp: climbs -X onto NW corner deck (x = -16)
+        { minX: -16.0, maxX: -5.0, minZ: -19.5, maxZ: -16.0, lowY: 0, highY: MEZZ_Y, direction: '-x' },
+        // NE Ramp: climbs -Z onto NE corner deck (z = -16)
+        { minX: 16.0, maxX: 19.5, minZ: -16.0, maxZ: -5.0, lowY: 0, highY: MEZZ_Y, direction: '-z' },
+        // SE Ramp: climbs +X onto SE corner deck (x = 16)
+        { minX: 5.0, maxX: 16.0, minZ: 16.0, maxZ: 19.5, lowY: 0, highY: MEZZ_Y, direction: '+x' },
+        // SW Ramp: climbs +Z onto SW corner deck (z = 16)
+        { minX: -19.5, maxX: -16.0, minZ: 5.0, maxZ: 16.0, lowY: 0, highY: MEZZ_Y, direction: '+z' },
+      ]
+    : [
+        // CCW NW Ramp: climbs -Z onto NW corner deck (z = -16)
+        { minX: -19.5, maxX: -16.0, minZ: -16.0, maxZ: -5.0, lowY: 0, highY: MEZZ_Y, direction: '-z' },
+        // CCW NE Ramp: climbs +X onto NE corner deck (x = 16)
+        { minX: 5.0, maxX: 16.0, minZ: -19.5, maxZ: -16.0, lowY: 0, highY: MEZZ_Y, direction: '+x' },
+        // CCW SE Ramp: climbs +Z onto SE corner deck (z = 16)
+        { minX: 16.0, maxX: 19.5, minZ: 5.0, maxZ: 16.0, lowY: 0, highY: MEZZ_Y, direction: '+z' },
+        // CCW SW Ramp: climbs -X onto SW corner deck (x = -16)
+        { minX: -16.0, maxX: -5.0, minZ: 16.0, maxZ: 19.5, lowY: 0, highY: MEZZ_Y, direction: '-x' },
+      ];
   for (const ramp of rampDefs) {
     ramps.push(ramp);
-    group.add(createRampMesh(ramp, palette.concrete));
-    // Crisp dark slate top landing strip visual trim
+    group.add(createBrutalistRampMesh(ramp, palette.concrete));
+    // Crisp ochre top landing strip visual trim
     if (ramp.direction === '-x') {
       addVisualBox(ramp.minX - 0.05, MEZZ_Y - 0.01, ramp.minZ, ramp.minX + 0.25, MEZZ_Y + 0.018, ramp.maxZ, palette.ochre, false);
     } else if (ramp.direction === '+x') {
@@ -304,26 +308,32 @@ export function generateGauntletArena(palette: MaterialPalette): LevelGeometryDa
   }
 
   // =========================================================================
-  // 5. 4 Recessed Corner Jump Pads (`palette.jumpPad` shader material)
+  // 5. 4 Recessed Shader Jump Pads (Corner-Recessed or Cardinal-Midlane)
   // =========================================================================
-  const padOffset = 12.8;
   const padRadius = 1.65;
-  const padCoords: Array<[number, number]> = [
-    [-padOffset, -padOffset],
-    [padOffset, -padOffset],
-    [padOffset, padOffset],
-    [-padOffset, padOffset],
-  ];
+  const padCoords: Array<[number, number]> = cardinalPads
+    ? [
+        [0, -14.2],
+        [0, 14.2],
+        [-14.2, 0],
+        [14.2, 0],
+      ]
+    : [
+        [-12.8, -12.8],
+        [12.8, -12.8],
+        [12.8, 12.8],
+        [-12.8, 12.8],
+      ];
   for (const [px, pz] of padCoords) {
-    const sx = px > 0 ? -1 : 1;
-    const sz = pz > 0 ? -1 : 1;
-    // Launches diagonally up and inward across central monoliths toward upper ledges & aerial sightlines
+    const sx = px === 0 ? 0 : px > 0 ? -1 : 1;
+    const sz = pz === 0 ? 0 : pz > 0 ? -1 : 1;
+    const launchScale = cardinalPads ? 9.2 : 7.4;
     jumpPads.push({
       x: px,
       y: 0.0,
       z: pz,
       radius: padRadius,
-      launchVelocity: { x: sx * 7.4, y: 15.8, z: sz * 7.4 },
+      launchVelocity: { x: sx * launchScale, y: 15.8, z: sz * launchScale },
     });
 
     const padMesh = new THREE.Mesh(
@@ -331,41 +341,84 @@ export function generateGauntletArena(palette: MaterialPalette): LevelGeometryDa
       palette.jumpPad,
     );
     padMesh.rotation.x = -Math.PI * 0.5;
-    // Rotate shader chevron orientation diagonally toward arena center
     padMesh.rotation.z = Math.atan2(sz, sx) - Math.PI * 0.5;
     padMesh.position.set(px, 0.035, pz);
     group.add(padMesh);
 
-    // Recessed corner ochre chevron accents framing the jump pad
     addVisualBox(px - 1.95, 0.008, pz - 1.95, px + 1.95, 0.04, pz - 1.82, palette.ochre, false);
     addVisualBox(px - 1.95, 0.008, pz + 1.82, px + 1.95, 0.04, pz + 1.95, palette.ochre, false);
   }
 
   // =========================================================================
-  // 6. Central Sunlit Monolith Courtyard Cover Slabs (1.1m–2.6m)
+  // 6. Seeded Courtyard Monument & Cover Cluster Preset
   // =========================================================================
-  // Inner cloister waist-high slide-peek slabs (4 symmetrical slabs framing (0,0,0))
-  addBox(-2.2, 0, -5.8, 2.2, 1.2, -5.15, 'cover'); // North
-  addBox(-2.2, 0, 5.15, 2.2, 1.2, 5.8, 'cover'); // South
-  addBox(-5.8, 0, -2.2, -5.15, 1.2, 2.2, 'cover'); // West
-  addBox(5.15, 0, -2.2, 5.8, 1.2, 2.2, 'cover'); // East
-  // Slate coping trim on inner cloister slabs
-  addVisualBox(-2.22, 1.18, -5.82, 2.22, 1.24, -5.13, palette.slate);
-  addVisualBox(-2.22, 1.18, 5.13, 2.22, 1.24, 5.82, palette.slate);
-  addVisualBox(-5.82, 1.18, -2.22, -5.13, 1.24, 2.22, palette.slate);
-  addVisualBox(5.13, 1.18, -2.22, 5.82, 1.24, 2.22, palette.slate);
+  const hasAnyBridge = hasNSBridge || hasEWBridge;
+  if (courtyardPreset === 'cloister') {
+    const slabShift = 5.15 + rng() * 0.8;
+    addBox(-2.2, 0, -(slabShift + 0.65), 2.2, 1.2, -slabShift, 'cover');
+    addBox(-2.2, 0, slabShift, 2.2, 1.2, slabShift + 0.65, 'cover');
+    addBox(-(slabShift + 0.65), 0, -2.2, -slabShift, 1.2, 2.2, 'cover');
+    addBox(slabShift, 0, -2.2, slabShift + 0.65, 1.2, 2.2, 'cover');
+    addVisualBox(-2.22, 1.18, -(slabShift + 0.67), 2.22, 1.24, -(slabShift - 0.02), palette.slate);
+    addVisualBox(-2.22, 1.18, slabShift - 0.02, 2.22, 1.24, slabShift + 0.67, palette.slate);
+    addVisualBox(-(slabShift + 0.67), 1.18, -2.22, -(slabShift - 0.02), 1.24, 2.22, palette.slate);
+    addVisualBox(slabShift - 0.02, 1.18, -2.22, slabShift + 0.67, 1.24, 2.22, palette.slate);
 
-  // Mid-ring monumental brutalist cover fins (2.55m tall) inviting slide-peeks & lateral breaks
-  addBox(-9.0, 0, -4.6, -8.1, 2.55, -2.0, 'cover');
-  addBox(8.1, 0, 2.0, 9.0, 2.55, 4.6, 'cover');
-  addBox(2.0, 0, -9.0, 4.6, 2.55, -8.1, 'cover');
-  addBox(-4.6, 0, 8.1, -2.0, 2.55, 9.0, 'cover');
+    addBox(-9.0, 0, -4.6, -8.1, 2.55, -2.0, 'cover');
+    addBox(8.1, 0, 2.0, 9.0, 2.55, 4.6, 'cover');
+    addBox(2.0, 0, -9.0, 4.6, 2.55, -8.1, 'cover');
+    addBox(-4.6, 0, 8.1, -2.0, 2.55, 9.0, 'cover');
+  } else if (courtyardPreset === 'monolith_cross') {
+    // Tall central brutalist obelisk (capped safely beneath bridge underside when bridged)
+    const obeliskH = hasAnyBridge ? deckMinY : 4.6;
+    addBox(-1.6, 0, -1.6, 1.6, obeliskH, 1.6, 'concrete');
+    addVisualBox(-1.64, 1.4, -1.64, 1.64, 1.62, 1.64, palette.ochre, false);
+    // 4 radial waist-high peek wings
+    addBox(-4.2, 0, -0.35, -1.6, 1.15, 0.35, 'cover');
+    addBox(1.6, 0, -0.35, 4.2, 1.15, 0.35, 'cover');
+    addBox(-0.35, 0, -4.2, 0.35, 1.15, -1.6, 'cover');
+    addBox(-0.35, 0, 1.6, 0.35, 1.15, 4.2, 'cover');
+    // 4 diagonal mid-ring cover fins
+    addBox(-8.6, 0, -8.6, -6.2, 2.45, -7.8, 'cover');
+    addBox(6.2, 0, -8.6, 8.6, 2.45, -7.8, 'cover');
+    addBox(6.2, 0, 7.8, 8.6, 2.45, 8.6, 'cover');
+    addBox(-8.6, 0, 7.8, -6.2, 2.45, 8.6, 'cover');
+  } else if (courtyardPreset === 'sunken_plaza') {
+    // Raised 0.60m central brutalist dais with twin smooth ramps
+    const daisH = 0.6;
+    addBox(-4.4, 0, -4.4, 4.4, daisH, 4.4, 'concrete');
+    const rN: ColliderRamp = { minX: -1.7, maxX: 1.7, minZ: -6.6, maxZ: -4.4, lowY: 0, highY: daisH, direction: '+z' };
+    const rS: ColliderRamp = { minX: -1.7, maxX: 1.7, minZ: 4.4, maxZ: 6.6, lowY: 0, highY: daisH, direction: '-z' };
+    ramps.push(rN, rS);
+    group.add(createBrutalistRampMesh(rN, palette.concrete));
+    group.add(createBrutalistRampMesh(rS, palette.concrete));
+    // Corner dais parapets
+    addBox(-4.4, daisH, -4.4, -2.2, daisH + 1.05, -3.85, 'cover');
+    addBox(2.2, daisH, -4.4, 4.4, daisH + 1.05, -3.85, 'cover');
+    addBox(-4.4, daisH, 3.85, -2.2, daisH + 1.05, 4.4, 'cover');
+    addBox(2.2, daisH, 3.85, 4.4, daisH + 1.05, 4.4, 'cover');
+    // Outer flank monoliths
+    addBox(-10.2, 0, -1.8, -9.4, 2.5, 1.8, 'cover');
+    addBox(9.4, 0, -1.8, 10.2, 2.5, 1.8, 'cover');
+  } else {
+    // 'twin_bastions': Two offset L-shaped brutalist walls framing a diagonal slide corridor
+    const flip = rng() < 0.5 ? 1 : -1;
+    addBox(-6.6, 0, flip * -4.8, -2.0, 2.35, flip * -4.0, 'cover');
+    addBox(-6.6, 0, Math.min(flip * -4.8, flip * -1.2), -5.8, 1.18, Math.max(flip * -4.8, flip * -1.2), 'cover');
+    addBox(2.0, 0, flip * 4.0, 6.6, 2.35, flip * 4.8, 'cover');
+    addBox(5.8, 0, Math.min(flip * 1.2, flip * 4.8), 6.6, 1.18, Math.max(flip * 1.2, flip * 4.8), 'cover');
+    // Complementary outer slide-peek blocks
+    addBox(-9.2, 0, flip * 4.4, -7.2, 1.2, flip * 5.1, 'cover');
+    addBox(7.2, 0, flip * -5.1, 9.2, 1.2, flip * -4.4, 'cover');
+  }
 
-  // Subtle low outer perimeter peek blocks (1.1m tall) near courtyard mid-axes
-  addBox(-1.6, 0, -13.6, 1.6, 1.1, -12.9, 'cover');
-  addBox(-1.6, 0, 12.9, 1.6, 1.1, 13.6, 'cover');
-  addBox(-13.6, 0, -1.6, -12.9, 1.1, 1.6, 'cover');
-  addBox(12.9, 0, -1.6, 13.6, 1.1, 1.6, 'cover');
+  // Outer perimeter low peek blocks (skip axes where cardinal jump pads sit)
+  if (!cardinalPads) {
+    addBox(-1.6, 0, -13.6, 1.6, 1.1, -12.9, 'cover');
+    addBox(-1.6, 0, 12.9, 1.6, 1.1, 13.6, 'cover');
+    addBox(-13.6, 0, -1.6, -12.9, 1.1, 1.6, 'cover');
+    addBox(12.9, 0, -1.6, 13.6, 1.1, 1.6, 'cover');
+  }
 
   // =========================================================================
   // 7. Rich Enemy Spawn Pool (8 Ground Flankers + 8 Elevated Marksman Perches)
@@ -393,8 +446,19 @@ export function generateGauntletArena(palette: MaterialPalette): LevelGeometryDa
     { position: { x: 21.2, y: MEZZ_Y, z: 0.0 }, yaw: yawToward({ x: 21.2, y: MEZZ_Y, z: 0 }, origin), archetype: 'marksman', coverHeight: 0.95 },
   ];
 
-  // Spawn slightly south of the center square with a crisp framed view across the courtyard
-  const playerSpawn = { position: { x: 0, y: 0, z: 8.5 }, yaw: 0 };
+  // Validate every enemy spawn against generated columns/cover boxes
+  const validatedSpawns: EnemySpawnPoint[] = enemySpawns.map((sp) => {
+    const safePos = nudgeToClearSpot(sp.position, boxes, 0.5);
+    return {
+      ...sp,
+      position: safePos,
+      yaw: yawToward(safePos, origin),
+    };
+  });
+
+  // Spawn slightly south of the center square, guaranteed clear of cover & ramps
+  const safePlayerPos = nudgeToClearSpot({ x: 0, y: 0, z: 9.2 }, boxes, 0.52);
+  const playerSpawn = { position: safePlayerPos, yaw: 0 };
 
   return {
     group,
@@ -402,9 +466,10 @@ export function generateGauntletArena(palette: MaterialPalette): LevelGeometryDa
     ramps,
     jumpPads,
     playerSpawn,
-    enemySpawns,
+    enemySpawns: validatedSpawns,
     menuOrbitCenter: { x: 0, y: 2.5, z: 0 },
     menuOrbitRadius: 26.0,
+    seed,
   };
 }
 
@@ -454,6 +519,7 @@ export function selectOutOfFovSpawns(
   playerForward: Vec3Like,
   targetArchetype: 'rusher' | 'marksman',
   boxes: readonly ColliderBox[] = [],
+  spawnGraceSec: number = GAUNTLET_SPAWN_GRACE_SEC,
 ): EnemySpawnPoint[] {
   if (candidates.length === 0 || count <= 0) return [];
 
@@ -529,7 +595,7 @@ export function selectOutOfFovSpawns(
       archetype: targetArchetype,
       patrolOffset: base.patrolOffset ? { ...base.patrolOffset } : undefined,
       coverHeight: base.coverHeight,
-      spawnGraceSec: GAUNTLET_SPAWN_GRACE_SEC,
+      spawnGraceSec,
     });
   }
   return chosen;
@@ -586,6 +652,7 @@ export class GauntletWaveDirector {
     spawnPool: EnemySpawnPoint[],
     callbacks: GauntletWaveCallbacks,
     boxes: readonly ColliderBox[] = [],
+    spawnGraceSec: number = GAUNTLET_SPAWN_GRACE_SEC,
   ): void {
     const safeDt = Math.max(0, dt);
 
@@ -604,7 +671,7 @@ export class GauntletWaveDirector {
     if (this.pendingSpawn) {
       this.pendingSpawn = false;
       this.waveActive = true;
-      const spawns = this.buildWaveSpawns(playerPos, playerForward, spawnPool, boxes);
+      const spawns = this.buildWaveSpawns(playerPos, playerForward, spawnPool, boxes, spawnGraceSec);
       callbacks.onSpawnWave(spawns);
       return;
     }
@@ -623,6 +690,7 @@ export class GauntletWaveDirector {
     playerForward: Vec3Like,
     spawnPool: EnemySpawnPoint[],
     boxes: readonly ColliderBox[] = [],
+    spawnGraceSec: number = GAUNTLET_SPAWN_GRACE_SEC,
   ): EnemySpawnPoint[] {
     if (spawnPool.length === 0) return [];
 
@@ -658,6 +726,7 @@ export class GauntletWaveDirector {
       playerForward,
       'rusher',
       boxes,
+      spawnGraceSec,
     );
     const marksmen = selectOutOfFovSpawns(
       effectivePerch,
@@ -666,6 +735,7 @@ export class GauntletWaveDirector {
       playerForward,
       'marksman',
       boxes,
+      spawnGraceSec,
     );
 
     return [...rushers, ...marksmen];

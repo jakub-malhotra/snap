@@ -1,9 +1,12 @@
 import {
+  DIFFICULTY_CONFIGS,
+  DIFFICULTY_TIERS,
   FOV_MAX,
   FOV_MIN,
   SENSITIVITY_MAX,
   SENSITIVITY_MIN,
   type AppScreen,
+  type DifficultyTier,
   type GameMode,
   type HudState,
   type PersonalBests,
@@ -15,6 +18,7 @@ export interface UICallbacks {
   onStartMode: (mode: GameMode) => void;
   onResume: () => void;
   onRestart: () => void;
+  onRestartSameSeed: () => void;
   onReturnToMenu: () => void;
   onWatchReplay: () => void;
   onSkipReplay: () => void;
@@ -172,6 +176,7 @@ export class UIManager {
   private readonly shell: HTMLDivElement;
 
   private settings: Settings;
+  private records: PersonalBests;
   private currentScreen: AppScreen = 'menu';
   private menuSettingsOpen = false;
   private disposed = false;
@@ -186,7 +191,12 @@ export class UIManager {
   // Menu refs
   private readonly killhouseBestLabelEl: HTMLSpanElement;
   private readonly killhouseBestEl: HTMLSpanElement;
+  private readonly gauntletBestLabelEl: HTMLSpanElement;
   private readonly gauntletBestEl: HTMLSpanElement;
+  private readonly menuDiffSlider: HTMLInputElement;
+  private readonly menuDiffBadgeEl: HTMLSpanElement;
+  private readonly menuDiffDescEl: HTMLSpanElement;
+  private readonly menuDiffStops: HTMLButtonElement[] = [];
   private readonly menuSettingsOverlay: HTMLDivElement;
   private readonly menuSettingsSlot: HTMLDivElement;
 
@@ -195,6 +205,8 @@ export class UIManager {
 
   // Shared Settings Controls (single instance so data-testids are always unique)
   private readonly settingsGroup: HTMLDivElement;
+  private readonly difficultySlider: HTMLInputElement;
+  private readonly difficultyValueEl: HTMLSpanElement;
   private readonly sensitivitySlider: HTMLInputElement;
   private readonly sensitivityValueEl: HTMLSpanElement;
   private readonly fovSlider: HTMLInputElement;
@@ -218,6 +230,7 @@ export class UIManager {
   private readonly hudTimerEl: HTMLDivElement;
   private readonly hudPillEl: HTMLDivElement;
   private readonly hudPillTextEl: HTMLSpanElement;
+  private readonly hudMetaEl: HTMLDivElement;
   private readonly wavePromptEl: HTMLDivElement;
   private readonly hpBoxEl: HTMLDivElement;
   private readonly hpValueEl: HTMLSpanElement;
@@ -250,6 +263,8 @@ export class UIManager {
   private lastTimerIdle: boolean | null = null;
   private lastPillText = '';
   private lastPillUnlocked: boolean | null = null;
+  private lastMetaText = '';
+  private lastMetaDiff: DifficultyTier | null = null;
   private lastHpText = '';
   private lastHpScale = -1;
   private lastHpLow: boolean | null = null;
@@ -281,12 +296,15 @@ export class UIManager {
     this.root = root;
     this.callbacks = callbacks;
     this.settings = { ...initialSettings };
+    this.records = { ...initialRecords };
 
     this.shell = createEl('div', 'snap-ui');
 
     // Build shared settings control block once
     const settingsBuilt = this.buildSettingsControls();
     this.settingsGroup = settingsBuilt.group;
+    this.difficultySlider = settingsBuilt.difficultySlider;
+    this.difficultyValueEl = settingsBuilt.difficultyValueEl;
     this.sensitivitySlider = settingsBuilt.sensitivitySlider;
     this.sensitivityValueEl = settingsBuilt.sensitivityValueEl;
     this.fovSlider = settingsBuilt.fovSlider;
@@ -302,7 +320,12 @@ export class UIManager {
     this.menuScreen = menuBuilt.screen;
     this.killhouseBestLabelEl = menuBuilt.killhouseBestLabelEl;
     this.killhouseBestEl = menuBuilt.killhouseBestEl;
+    this.gauntletBestLabelEl = menuBuilt.gauntletBestLabelEl;
     this.gauntletBestEl = menuBuilt.gauntletBestEl;
+    this.menuDiffSlider = menuBuilt.diffSlider;
+    this.menuDiffBadgeEl = menuBuilt.diffBadgeEl;
+    this.menuDiffDescEl = menuBuilt.diffDescEl;
+    this.menuDiffStops.push(...menuBuilt.diffStops);
     this.menuSettingsOverlay = menuBuilt.settingsOverlay;
     this.menuSettingsSlot = menuBuilt.settingsSlot;
 
@@ -321,6 +344,7 @@ export class UIManager {
     this.hudTimerEl = hudBuilt.hudTimerEl;
     this.hudPillEl = hudBuilt.hudPillEl;
     this.hudPillTextEl = hudBuilt.hudPillTextEl;
+    this.hudMetaEl = hudBuilt.hudMetaEl;
     this.wavePromptEl = hudBuilt.wavePromptEl;
     this.hpBoxEl = hudBuilt.hpBoxEl;
     this.hpValueEl = hudBuilt.hpValueEl;
@@ -440,6 +464,19 @@ export class UIManager {
     if (pillUnlocked !== this.lastPillUnlocked) {
       this.hudPillEl.classList.toggle('is-unlocked', pillUnlocked);
       this.lastPillUnlocked = pillUnlocked;
+    }
+
+    // Difficulty & Seed meta tag
+    const diffCfg = DIFFICULTY_CONFIGS[state.difficulty];
+    const metaText =
+      state.seed !== undefined ? `${diffCfg.label} · SEED #${state.seed}` : diffCfg.label;
+    if (metaText !== this.lastMetaText) {
+      this.hudMetaEl.textContent = metaText;
+      this.lastMetaText = metaText;
+    }
+    if (state.difficulty !== this.lastMetaDiff) {
+      this.hudMetaEl.className = `snap-hud-meta is-${state.difficulty}`;
+      this.lastMetaDiff = state.difficulty;
     }
 
     // Health
@@ -593,23 +630,27 @@ export class UIManager {
     if (this.disposed) return;
 
     const isGauntlet = stats.mode === 'gauntlet';
+    const diffLabel = DIFFICULTY_CONFIGS[stats.difficulty].label;
     this.summaryCardEl.classList.toggle('is-gauntlet', isGauntlet);
-    this.summaryModeEl.textContent = isGauntlet ? 'GAUNTLET' : 'KILLHOUSE';
+    this.summaryModeEl.textContent = `${isGauntlet ? 'GAUNTLET' : 'KILLHOUSE'} · ${diffLabel}`;
     this.summaryNewBestEl.classList.toggle('is-visible', stats.isNewBest);
 
     if (isGauntlet) {
       this.summaryPrimaryLabelEl.textContent = 'WAVE REACHED';
       this.summaryPrimaryValueEl.textContent = `WAVE ${formatWave(stats.wave)}`;
       this.summaryOutcomeEl.textContent = stats.victory ? 'ARENA CLEARED' : 'RUN ENDED';
-      this.summarySubLeftEl.textContent = `TIME  ${formatTime(stats.timeSec)}`;
+      this.summarySubLeftEl.textContent =
+        stats.seed !== undefined
+          ? `TIME ${formatTime(stats.timeSec)} · #${stats.seed}`
+          : `TIME  ${formatTime(stats.timeSec)}`;
     } else {
       this.summaryPrimaryLabelEl.textContent = 'CLEAR TIME';
       this.summaryPrimaryValueEl.textContent = formatTime(stats.timeSec);
       this.summaryOutcomeEl.textContent = stats.victory ? 'COURSE CLEARED' : 'RUN INCOMPLETE';
       this.summarySubLeftEl.textContent =
         stats.seed !== undefined
-          ? `SEED #${stats.seed} · ANY LAYOUT`
-          : 'TACTICAL CQB · ANY LAYOUT';
+          ? `SEED #${stats.seed} · ${diffLabel}`
+          : `TACTICAL CQB · ${diffLabel}`;
     }
 
     this.summaryKillsEl.textContent = String(Math.max(0, stats.kills));
@@ -649,18 +690,46 @@ export class UIManager {
     this.leanToggleBtn.setAttribute('aria-checked', String(isToggle));
     this.leanHoldOpt.classList.toggle('is-selected', !isToggle);
     this.leanToggleOpt.classList.toggle('is-selected', isToggle);
+
+    const diffTier = DIFFICULTY_TIERS.includes(settings.difficulty) ? settings.difficulty : 'standard';
+    const diffIdx = DIFFICULTY_TIERS.indexOf(diffTier);
+    const diffCfg = DIFFICULTY_CONFIGS[diffTier];
+    this.difficultySlider.value = String(diffIdx);
+    this.difficultyValueEl.textContent = diffCfg.label;
+    setSliderFill(this.difficultySlider, diffIdx, 0, DIFFICULTY_TIERS.length - 1);
+
+    this.menuDiffSlider.value = String(diffIdx);
+    setSliderFill(this.menuDiffSlider, diffIdx, 0, DIFFICULTY_TIERS.length - 1);
+    this.menuDiffBadgeEl.textContent = diffCfg.label;
+    this.menuDiffBadgeEl.className = `snap-difficulty__badge is-${diffTier}`;
+    this.menuDiffDescEl.textContent = diffCfg.shortDesc;
+    for (let i = 0; i < this.menuDiffStops.length; i++) {
+      this.menuDiffStops[i].classList.toggle('is-active', i === diffIdx);
+    }
+    this.updateRecords(this.records);
   }
 
   public updateRecords(records: PersonalBests): void {
     if (this.disposed) return;
+    this.records = { ...records };
+    const tier = this.settings.difficulty ?? 'standard';
+    const tierLabel = DIFFICULTY_CONFIGS[tier].label;
+
+    const khByDiff = records.killhouseByDifficulty?.[tier];
+    const khSec =
+      khByDiff?.sec ?? (tier === 'standard' ? records.killhouseBestSec : null);
+    const khSeed =
+      khByDiff?.seed ?? (tier === 'standard' ? records.killhouseBestSeed ?? null : null);
+
     this.killhouseBestLabelEl.textContent =
-      records.killhouseBestSeed != null
-        ? `BEST · #${records.killhouseBestSeed}`
-        : 'BEST RUN (ANY)';
-    this.killhouseBestEl.textContent =
-      records.killhouseBestSec !== null ? formatTime(records.killhouseBestSec) : '--:--.--';
-    this.gauntletBestEl.textContent =
-      records.gauntletBestWave > 0 ? `W${formatWave(records.gauntletBestWave)}` : 'W--';
+      khSeed != null ? `${tierLabel} · #${khSeed}` : `BEST · ${tierLabel}`;
+    this.killhouseBestEl.textContent = khSec !== null ? formatTime(khSec) : '--:--.--';
+
+    const gtByDiff = records.gauntletByDifficulty?.[tier];
+    const gtWave =
+      gtByDiff?.wave ?? (tier === 'standard' ? records.gauntletBestWave : 0);
+    this.gauntletBestLabelEl.textContent = `BEST · ${tierLabel}`;
+    this.gauntletBestEl.textContent = gtWave > 0 ? `W${formatWave(gtWave)}` : 'W--';
   }
 
   public dispose(): void {
@@ -693,6 +762,28 @@ export class UIManager {
 
   private buildSettingsControls() {
     const group = createEl('div', 'snap-settings');
+
+    // Difficulty
+    const diffRow = createEl('div', 'snap-setting-row');
+    const diffHead = createEl('div', 'snap-setting-head');
+    diffHead.appendChild(createEl('label', 'snap-setting-label', 'Difficulty'));
+    const difficultyValueEl = createEl('span', 'snap-setting-value', 'STANDARD');
+    diffHead.appendChild(difficultyValueEl);
+    const difficultySlider = createEl('input', 'snap-slider');
+    difficultySlider.type = 'range';
+    difficultySlider.min = '0';
+    difficultySlider.max = String(DIFFICULTY_TIERS.length - 1);
+    difficultySlider.step = '1';
+    difficultySlider.setAttribute('data-testid', 'slider-difficulty-settings');
+    difficultySlider.setAttribute('aria-label', 'Difficulty');
+    diffRow.append(diffHead, difficultySlider);
+
+    this.listen(difficultySlider, 'input', () => {
+      const idx = Math.round(clamp(parseFloat(difficultySlider.value), 0, DIFFICULTY_TIERS.length - 1));
+      const tier = DIFFICULTY_TIERS[idx];
+      this.settings.difficulty = tier;
+      this.callbacks.onSettingsChange({ difficulty: tier });
+    });
 
     // Sensitivity
     const sensRow = createEl('div', 'snap-setting-row');
@@ -788,10 +879,12 @@ export class UIManager {
       this.callbacks.onSettingsChange({ leanMode: next });
     });
 
-    group.append(sensRow, fovRow, volRow, leanRow);
+    group.append(diffRow, sensRow, fovRow, volRow, leanRow);
 
     return {
       group,
+      difficultySlider,
+      difficultyValueEl,
       sensitivitySlider,
       sensitivityValueEl,
       fovSlider,
@@ -855,14 +948,60 @@ export class UIManager {
       createEl('span', 'snap-mode-card__desc', 'High-Speed Arena · Slide · Quickscope Sniper'),
     );
     const gtSide = createEl('div', 'snap-mode-card__side');
-    gtSide.appendChild(createEl('span', 'snap-mode-card__best-label', 'BEST'));
+    const gauntletBestLabelEl = createEl('span', 'snap-mode-card__best-label', 'BEST · STANDARD');
+    gtSide.appendChild(gauntletBestLabelEl);
     const gauntletBestEl = createEl('span', 'snap-mode-card__best-value', 'W--');
     gtSide.appendChild(gauntletBestEl);
     gtSide.appendChild(createArrowIcon());
     gauntletCard.append(gtBody, gtSide);
     this.listen(gauntletCard, 'click', () => this.callbacks.onStartMode('gauntlet'));
 
-    modes.append(killhouseCard, gauntletCard);
+    // Main Menu Brutalist 4-tier Difficulty Slider
+    const diffPanel = createEl('div', 'snap-difficulty');
+    diffPanel.setAttribute('data-testid', 'menu-difficulty');
+    const diffHead = createEl('div', 'snap-difficulty__head');
+    diffHead.appendChild(createEl('span', 'snap-difficulty__label', 'DIFFICULTY'));
+    const diffBadgeEl = createEl('span', 'snap-difficulty__badge is-standard', 'STANDARD');
+    diffBadgeEl.setAttribute('data-testid', 'difficulty-badge');
+    diffHead.appendChild(diffBadgeEl);
+
+    const diffSlider = createEl('input', 'snap-slider snap-difficulty__slider');
+    diffSlider.type = 'range';
+    diffSlider.min = '0';
+    diffSlider.max = String(DIFFICULTY_TIERS.length - 1);
+    diffSlider.step = '1';
+    diffSlider.setAttribute('data-testid', 'slider-difficulty');
+    diffSlider.setAttribute('aria-label', 'Difficulty');
+    this.listen(diffSlider, 'input', () => {
+      const idx = Math.round(clamp(parseFloat(diffSlider.value), 0, DIFFICULTY_TIERS.length - 1));
+      const tier = DIFFICULTY_TIERS[idx];
+      this.settings.difficulty = tier;
+      this.callbacks.onSettingsChange({ difficulty: tier });
+    });
+
+    const stopsRow = createEl('div', 'snap-difficulty__stops');
+    const diffStops: HTMLButtonElement[] = [];
+    for (let i = 0; i < DIFFICULTY_TIERS.length; i++) {
+      const tier = DIFFICULTY_TIERS[i];
+      const stopBtn = createEl('button', 'snap-difficulty__stop', DIFFICULTY_CONFIGS[tier].label);
+      stopBtn.type = 'button';
+      stopBtn.setAttribute('data-testid', `difficulty-stop-${tier}`);
+      this.listen(stopBtn, 'click', () => {
+        this.settings.difficulty = tier;
+        this.callbacks.onSettingsChange({ difficulty: tier });
+      });
+      stopsRow.appendChild(stopBtn);
+      diffStops.push(stopBtn);
+    }
+
+    const diffDescEl = createEl(
+      'span',
+      'snap-difficulty__desc',
+      DIFFICULTY_CONFIGS.standard.shortDesc,
+    );
+    diffPanel.append(diffHead, diffSlider, stopsRow, diffDescEl);
+
+    modes.append(killhouseCard, gauntletCard, diffPanel);
     center.appendChild(modes);
 
     // Bottom bar
@@ -919,7 +1058,12 @@ export class UIManager {
       screen,
       killhouseBestLabelEl,
       killhouseBestEl,
+      gauntletBestLabelEl,
       gauntletBestEl,
+      diffSlider,
+      diffBadgeEl,
+      diffDescEl,
+      diffStops,
       settingsOverlay,
       settingsSlot,
     };
@@ -1123,7 +1267,9 @@ export class UIManager {
     hudPillEl.appendChild(createEl('span', 'snap-hud-pill__dot'));
     const hudPillTextEl = createEl('span', undefined, 'TARGETS 0 / 0');
     hudPillEl.appendChild(hudPillTextEl);
-    top.append(hudTimerEl, hudPillEl);
+    const hudMetaEl = createEl('div', 'snap-hud-meta is-standard', 'STANDARD');
+    hudMetaEl.setAttribute('data-testid', 'hud-meta');
+    top.append(hudTimerEl, hudPillEl, hudMetaEl);
 
     // Inter-wave Replay Highlight Prompt
     const wavePromptEl = createEl('div', 'snap-wave-prompt');
@@ -1182,6 +1328,7 @@ export class UIManager {
       hudTimerEl,
       hudPillEl,
       hudPillTextEl,
+      hudMetaEl,
       wavePromptEl,
       hpBoxEl,
       hpValueEl,
@@ -1210,18 +1357,23 @@ export class UIManager {
     this.listen(resumeBtn, 'click', () => this.callbacks.onResume());
 
     const secondaryRow = createEl('div', 'snap-pause__row');
-    const restartBtn = createEl('button', 'snap-btn', 'Restart');
+    const restartBtn = createEl('button', 'snap-btn', 'New Seed');
     restartBtn.type = 'button';
     restartBtn.setAttribute('data-testid', 'btn-restart');
     this.listen(restartBtn, 'click', () => this.callbacks.onRestart());
 
-    const menuBtn = createEl('button', 'snap-btn snap-btn--ghost', 'Main Menu');
+    const retrySeedBtn = createEl('button', 'snap-btn', 'Retry Same Seed');
+    retrySeedBtn.type = 'button';
+    retrySeedBtn.setAttribute('data-testid', 'btn-retry-seed');
+    this.listen(retrySeedBtn, 'click', () => this.callbacks.onRestartSameSeed());
+    secondaryRow.append(restartBtn, retrySeedBtn);
+
+    const menuBtn = createEl('button', 'snap-btn snap-btn--ghost snap-btn--block', 'Main Menu');
     menuBtn.type = 'button';
     menuBtn.setAttribute('data-testid', 'btn-menu');
     this.listen(menuBtn, 'click', () => this.callbacks.onReturnToMenu());
-    secondaryRow.append(restartBtn, menuBtn);
 
-    actions.append(resumeBtn, secondaryRow);
+    actions.append(resumeBtn, secondaryRow, menuBtn);
 
     const divider = createEl('div', 'snap-pause__divider');
     const settingsSlot = createEl('div');
@@ -1322,18 +1474,23 @@ export class UIManager {
     this.listen(watchReplayBtn, 'click', () => this.callbacks.onWatchReplay());
 
     const bottomRow = createEl('div', 'snap-summary__row');
-    const playAgainBtn = createEl('button', 'snap-btn snap-btn--primary', 'Play Again');
+    const playAgainBtn = createEl('button', 'snap-btn snap-btn--primary', 'New Seed');
     playAgainBtn.type = 'button';
     playAgainBtn.setAttribute('data-testid', 'btn-play-again');
     this.listen(playAgainBtn, 'click', () => this.callbacks.onRestart());
 
-    const menuBtn = createEl('button', 'snap-btn snap-btn--ghost', 'Main Menu');
+    const retrySeedBtn = createEl('button', 'snap-btn', 'Retry Same Seed');
+    retrySeedBtn.type = 'button';
+    retrySeedBtn.setAttribute('data-testid', 'btn-summary-retry-seed');
+    this.listen(retrySeedBtn, 'click', () => this.callbacks.onRestartSameSeed());
+    bottomRow.append(playAgainBtn, retrySeedBtn);
+
+    const menuBtn = createEl('button', 'snap-btn snap-btn--ghost snap-btn--block', 'Main Menu');
     menuBtn.type = 'button';
     menuBtn.setAttribute('data-testid', 'btn-summary-menu');
     this.listen(menuBtn, 'click', () => this.callbacks.onReturnToMenu());
-    bottomRow.append(playAgainBtn, menuBtn);
 
-    actions.append(watchReplayBtn, bottomRow);
+    actions.append(watchReplayBtn, bottomRow, menuBtn);
 
     cardEl.append(eyebrowRow, hero, grid, subline, actions);
     screen.appendChild(cardEl);

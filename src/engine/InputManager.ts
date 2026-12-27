@@ -1,10 +1,12 @@
 import {
   DEFAULT_SETTINGS,
+  DIFFICULTY_TIERS,
   FOV_MAX,
   FOV_MIN,
   SENSITIVITY_MAX,
   SENSITIVITY_MIN,
   SETTINGS_STORAGE_KEY,
+  type DifficultyTier,
   type Settings,
   type WeaponId,
 } from './types';
@@ -51,6 +53,11 @@ function sanitizeSettings(raw: Partial<Settings> | null | undefined): Settings {
         : base.volume,
     leanMode: raw?.leanMode === 'toggle' || raw?.leanMode === 'hold' ? raw.leanMode : base.leanMode,
     invertY: typeof raw?.invertY === 'boolean' ? raw.invertY : base.invertY,
+    difficulty:
+      typeof raw?.difficulty === 'string' &&
+      DIFFICULTY_TIERS.includes(raw.difficulty as DifficultyTier)
+        ? (raw.difficulty as DifficultyTier)
+        : base.difficulty,
   };
 }
 

@@ -698,12 +698,12 @@ export class PlayerController {
     this.leanClampedRoll = -ratio * p.maxLeanRollRad;
   }
 
-  takeDamage(amount: number, sourcePos?: Vec3Like): void {
+  takeDamage(amount: number, sourcePos?: Vec3Like, graceSec = POST_HIT_INVULN_SEC): void {
     if (amount <= 0 || this.health <= 0 || this.damageGraceTimer > 0) return;
 
     this.health = Math.max(0, this.health - amount);
     this.damageFlashAlpha = 1.0;
-    this.damageGraceTimer = POST_HIT_INVULN_SEC;
+    this.damageGraceTimer = Math.max(0, graceSec);
 
     if (sourcePos) {
       const dx = sourcePos.x - this.pos.x;
