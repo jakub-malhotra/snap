@@ -53,7 +53,7 @@ export function getRampHeight(ramp: ColliderRamp, x: number, z: number): number 
  * Computes the unit upward surface normal of a ramp.
  * Its horizontal (x, z) components point downhill along the slope.
  */
-function getRampNormal(ramp: ColliderRamp): Vec3Like {
+function getRampNormal(ramp: ColliderRamp, out?: Vec3Like): Vec3Like {
   const rise = ramp.highY - ramp.lowY;
   let nx = 0;
   let nz = 0;
@@ -82,6 +82,12 @@ function getRampNormal(ramp: ColliderRamp): Vec3Like {
   }
 
   const len = Math.sqrt(nx * nx + 1 + nz * nz);
+  if (out) {
+    out.x = nx / len;
+    out.y = 1 / len;
+    out.z = nz / len;
+    return out;
+  }
   return { x: nx / len, y: 1 / len, z: nz / len };
 }
 
@@ -105,11 +111,16 @@ function hasCeilingClearance(
   topY: number,
   radius: number,
   boxes: readonly ColliderBox[],
+  landingMaxY?: number,
 ): boolean {
   const r = radius * 0.92;
   for (let i = 0; i < boxes.length; i++) {
     const b = boxes[i];
     if (b.maxY <= bottomY + 0.01 || b.minY >= topY - 0.01) continue;
+    // Allow flush mezzanine landing slab at top end of ramp without falsely blocking
+    if (landingMaxY !== undefined && b.maxY <= landingMaxY + 0.02 && b.maxY <= bottomY + 0.18) {
+      continue;
+    }
     if (circleIntersectsBoxXZ(x, z, r, b)) {
       return false;
     }
@@ -117,10 +128,24 @@ function hasCeilingClearance(
   return true;
 }
 
+function isLowEndRampEntry(ramp: ColliderRamp, x: number, z: number): boolean {
+  switch (ramp.direction) {
+    case '+x':
+      return x < ramp.minX && z >= ramp.minZ && z <= ramp.maxZ;
+    case '-x':
+      return x > ramp.maxX && z >= ramp.minZ && z <= ramp.maxZ;
+    case '+z':
+      return z < ramp.minZ && x >= ramp.minX && x <= ramp.maxX;
+    case '-z':
+      return z > ramp.maxZ && x >= ramp.minX && x <= ramp.maxX;
+  }
+}
+
 /**
  * Resolves cylinder/capsule player movement against axis-aligned boxes and ramps.
  * Mutates `pos` and `vel` in-place to apply sliding collisions, 0.32m step-up clearance,
- * floor/ceiling clamping, and smooth ramp elevation/slope detection.
+ * solid ramp side/back wedge collision, floor/ceiling clamping, and safe ramp elevation.
+ * Optionally writes the result into `out` and slope normal into `slopeOut` for zero-GC updates.
  */
 export function resolvePlayerMovement(
   pos: Vec3Like,
@@ -129,6 +154,8 @@ export function resolvePlayerMovement(
   height: number,
   boxes: readonly ColliderBox[],
   ramps: readonly ColliderRamp[],
+  out?: MoveResult,
+  slopeOut?: Vec3Like,
 ): MoveResult {
   let grounded = false;
   let hitCeiling = false;
@@ -243,6 +270,83 @@ export function resolvePlayerMovement(
         vel.z -= vn * nz;
       }
     }
+
+    // Solid ramp side & back wedge push-out planes (prevent walking into/under ramps)
+    for (let i = 0; i < ramps.length; i++) {
+      const ramp = ramps[i];
+      if (pos.y + height <= ramp.lowY + 0.005 || pos.y >= ramp.highY - 0.005) {
+        continue;
+      }
+
+      const cx = pos.x < ramp.minX ? ramp.minX : pos.x > ramp.maxX ? ramp.maxX : pos.x;
+      const cz = pos.z < ramp.minZ ? ramp.minZ : pos.z > ramp.maxZ ? ramp.maxZ : pos.z;
+      const dx = pos.x - cx;
+      const dz = pos.z - cz;
+      const distSq = dx * dx + dz * dz;
+
+      if (distSq >= radius * radius) {
+        continue;
+      }
+
+      const surfaceY = getRampHeight(ramp, cx, cz);
+      if (surfaceY === null) {
+        continue;
+      }
+
+      // Already at or above the sloped surface (e.g., walking down from mezzanine or landing on top)
+      if (pos.y >= surfaceY - 0.02) {
+        continue;
+      }
+
+      let nx = 0;
+      let nz = 0;
+      let pen = 0;
+
+      if (distSq > 1e-10) {
+        // Allow smooth entry strictly through the low-end face when within step height
+        if (isLowEndRampEntry(ramp, pos.x, pos.z) && ramp.lowY - pos.y <= STEP_HEIGHT) {
+          continue;
+        }
+        const dist = Math.sqrt(distSq);
+        nx = dx / dist;
+        nz = dz / dist;
+        pen = radius - dist;
+      } else {
+        // Center is inside the ramp footprint: allow riding/stepping up near the surface
+        if (surfaceY - pos.y <= STEP_HEIGHT) {
+          continue;
+        }
+        // Embedded underneath the ramp wedge: push out along shallowest horizontal face
+        const penMinX = pos.x - ramp.minX;
+        const penMaxX = ramp.maxX - pos.x;
+        const penMinZ = pos.z - ramp.minZ;
+        const penMaxZ = ramp.maxZ - pos.z;
+        const minPen = Math.min(penMinX, penMaxX, penMinZ, penMaxZ);
+
+        if (minPen === penMinX) {
+          nx = -1;
+          pen = penMinX + radius;
+        } else if (minPen === penMaxX) {
+          nx = 1;
+          pen = penMaxX + radius;
+        } else if (minPen === penMinZ) {
+          nz = -1;
+          pen = penMinZ + radius;
+        } else {
+          nz = 1;
+          pen = penMaxZ + radius;
+        }
+      }
+
+      pos.x += nx * pen;
+      pos.z += nz * pen;
+
+      const vn = vel.x * nx + vel.z * nz;
+      if (vn < 0) {
+        vel.x -= vn * nx;
+        vel.z -= vn * nz;
+      }
+    }
   }
 
   // Pass 3: Floor and ceiling clamping vs boxes
@@ -286,12 +390,17 @@ export function resolvePlayerMovement(
 
     // Only interact with the ramp when near its surface (walking up/down or landing on it)
     const delta = rampY - pos.y;
-    const canStepUp = delta >= -0.18 && delta <= STEP_HEIGHT + 0.2 && vel.y <= 1.0;
-    const landingDown = vel.y <= 0 && pos.y < rampY && pos.y >= ramp.lowY - 0.2 && delta <= height * 0.55;
+    const nearLowEnd = rampY - ramp.lowY <= STEP_HEIGHT + 0.25;
+    const maxStepDelta = nearLowEnd ? STEP_HEIGHT + 0.2 : STEP_HEIGHT;
+    const canStepUp = delta >= -0.18 && delta <= maxStepDelta && vel.y <= 1.0;
+    const landingDown =
+      vel.y < -0.1 && pos.y < rampY && pos.y >= ramp.lowY - 0.2 && delta <= height * 0.55;
 
     if ((canStepUp || landingDown) && rampY > bestRampY) {
-      bestRampY = rampY;
-      bestRamp = ramp;
+      if (hasCeilingClearance(pos.x, pos.z, rampY, rampY + height, radius, boxes, ramp.highY)) {
+        bestRampY = rampY;
+        bestRamp = ramp;
+      }
     }
   }
 
@@ -300,10 +409,16 @@ export function resolvePlayerMovement(
       pos.y = bestRampY;
       vel.y = 0;
       grounded = true;
-      onRampSlope = getRampNormal(bestRamp);
+      onRampSlope = getRampNormal(bestRamp, slopeOut);
     }
   }
 
+  if (out) {
+    out.grounded = grounded;
+    out.hitCeiling = hitCeiling;
+    out.onRampSlope = onRampSlope;
+    return out;
+  }
   return { grounded, hitCeiling, onRampSlope };
 }
 
@@ -333,6 +448,8 @@ export function checkJumpPads(
 /**
  * Zero-allocation analytical ray-AABB and ray-ramp intersection.
  * Returns exact hit point, unit outward normal, and hit distance.
+ * Rays originating inside solid AABBs or ramp wedges immediately return distance: 0.
+ * Optionally writes the result into `out` to avoid allocations in hot loops.
  */
 export function raycastWorld(
   origin: Vec3Like,
@@ -340,6 +457,7 @@ export function raycastWorld(
   maxDist: number,
   boxes: readonly ColliderBox[],
   ramps: readonly ColliderRamp[],
+  out?: HitResult,
 ): HitResult {
   const ox = origin.x;
   const oy = origin.y;
@@ -347,6 +465,19 @@ export function raycastWorld(
 
   const rawLen = Math.sqrt(dir.x * dir.x + dir.y * dir.y + dir.z * dir.z);
   if (rawLen <= EPS || maxDist <= 0) {
+    if (out) {
+      out.hit = false;
+      out.point.x = ox;
+      out.point.y = oy;
+      out.point.z = oz;
+      out.normal.x = 0;
+      out.normal.y = 1;
+      out.normal.z = 0;
+      out.distance = maxDist;
+      out.enemyId = undefined;
+      out.hitZone = undefined;
+      return out;
+    }
     return {
       hit: false,
       point: { x: ox, y: oy, z: oz },
@@ -358,6 +489,31 @@ export function raycastWorld(
   const dx = dir.x / rawLen;
   const dy = dir.y / rawLen;
   const dz = dir.z / rawLen;
+
+  const writeInsideHit = (): HitResult => {
+    const inx = dx === 0 ? 0 : -dx;
+    const iny = dy === 0 ? 0 : -dy;
+    const inz = dz === 0 ? 0 : -dz;
+    if (out) {
+      out.hit = true;
+      out.point.x = ox;
+      out.point.y = oy;
+      out.point.z = oz;
+      out.normal.x = inx;
+      out.normal.y = iny;
+      out.normal.z = inz;
+      out.distance = 0;
+      out.enemyId = undefined;
+      out.hitZone = undefined;
+      return out;
+    }
+    return {
+      hit: true,
+      point: { x: ox, y: oy, z: oz },
+      normal: { x: inx, y: iny, z: inz },
+      distance: 0,
+    };
+  };
 
   const invX = Math.abs(dx) > EPS ? 1 / dx : Infinity;
   const invY = Math.abs(dy) > EPS ? 1 / dy : Infinity;
@@ -447,6 +603,23 @@ export function raycastWorld(
       if (tMin > tMax) continue;
     }
 
+    if (tMin === 0 && tMax > EPS) {
+      const eps = Math.min(1e-4, tMax * 0.5);
+      const px = ox + dx * eps;
+      const py = oy + dy * eps;
+      const pz = oz + dz * eps;
+      if (
+        px > b.minX &&
+        px < b.maxX &&
+        py > b.minY &&
+        py < b.maxY &&
+        pz > b.minZ &&
+        pz < b.maxZ
+      ) {
+        return writeInsideHit();
+      }
+    }
+
     if (tMin > 0 && tMin < bestDist && (nx !== 0 || ny !== 0 || nz !== 0)) {
       bestDist = tMin;
       hit = true;
@@ -507,6 +680,26 @@ export function raycastWorld(
       if (t1 > btMin) btMin = t1;
       if (t2 < btMax) btMax = t2;
       if (btMin > btMax) continue;
+    }
+
+    // Immediate distance-0 hit if ray originates inside (or points strictly into) the ramp wedge
+    if (ox > r.minX + EPS && ox < r.maxX - EPS && oz > r.minZ + EPS && oz < r.maxZ - EPS) {
+      const rH0 = getRampHeight(r, ox, oz);
+      if (rH0 !== null && oy > r.lowY + EPS && oy < rH0 - EPS) {
+        return writeInsideHit();
+      }
+    }
+    if (btMin === 0 && btMax > EPS) {
+      const eps = Math.min(1e-4, btMax * 0.5);
+      const px = ox + dx * eps;
+      const py = oy + dy * eps;
+      const pz = oz + dz * eps;
+      if (px > r.minX && px < r.maxX && pz > r.minZ && pz < r.maxZ) {
+        const rHp = getRampHeight(r, px, pz);
+        if (rHp !== null && py > r.lowY && py < rHp) {
+          return writeInsideHit();
+        }
+      }
     }
 
     const rise = r.highY - r.lowY;
@@ -676,6 +869,19 @@ export function raycastWorld(
     }
   }
 
+  if (out) {
+    out.hit = hit;
+    out.point.x = ox + dx * bestDist;
+    out.point.y = oy + dy * bestDist;
+    out.point.z = oz + dz * bestDist;
+    out.normal.x = hnx;
+    out.normal.y = hny;
+    out.normal.z = hnz;
+    out.distance = bestDist;
+    out.enemyId = undefined;
+    out.hitZone = undefined;
+    return out;
+  }
   return {
     hit,
     point: {

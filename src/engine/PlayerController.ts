@@ -4,11 +4,13 @@ import {
   checkJumpPads,
   raycastWorld,
   resolvePlayerMovement,
+  type MoveResult,
 } from './Physics';
 import type {
   ColliderBox,
   ColliderRamp,
   GameMode,
+  HitResult,
   IAudioEngine,
   JumpPad,
   Vec3Like,
@@ -162,18 +164,32 @@ export class PlayerController {
   private leanClampedOffset = 0;
   private leanClampedRoll = 0;
 
-  // Damage & flinch feedback
+  // Damage, recoil & flinch feedback
   private damageFlashAlpha = 0;
   private damageAngleRad: number | null = null;
   private flinchPitch = 0;
   private flinchRoll = 0;
+  private recoilPitch = 0;
 
   // Footsteps
   private footstepAccum = 0;
 
-  // Pre-allocated raycast origin/dir for wall-clamped leaning
+  // Pre-allocated scratch buffers to eliminate hot-loop GC allocations
   private readonly leanOrigin: Vec3Like = { x: 0, y: 0, z: 0 };
   private readonly leanDir: Vec3Like = { x: 1, y: 0, z: 0 };
+  private readonly scratchMouseDelta = { dx: 0, dy: 0 };
+  private readonly scratchMoveResult: MoveResult = {
+    grounded: true,
+    hitCeiling: false,
+    onRampSlope: null,
+  };
+  private readonly scratchRampSlope: Vec3Like = { x: 0, y: 1, z: 0 };
+  private readonly scratchLeanHit: HitResult = {
+    hit: false,
+    point: { x: 0, y: 0, z: 0 },
+    normal: { x: 0, y: 1, z: 0 },
+    distance: 0,
+  };
 
   constructor(audio?: IAudioEngine | null) {
     this.audio = audio ?? null;
@@ -226,6 +242,7 @@ export class PlayerController {
     this.damageAngleRad = null;
     this.flinchPitch = 0;
     this.flinchRoll = 0;
+    this.recoilPitch = 0;
     this.footstepAccum = 0;
   }
 
@@ -238,12 +255,12 @@ export class PlayerController {
     const dt = clamp(rawDt, 0, 0.05);
     if (dt <= 0) return;
 
-    const settings = input.getSettings();
+    const settings = input.getSettingsReadonly();
     const isAds = Boolean(options?.isAds);
     const movementLocked = Boolean(options?.movementLocked);
     const p = this.profile;
 
-    // 1. Decay visual/damage feedback even when movement locked
+    // 1. Decay visual/damage/recoil feedback even when movement locked
     if (this.damageFlashAlpha > 0) {
       this.damageFlashAlpha = Math.max(0, this.damageFlashAlpha - dt * 2.2);
       if (this.damageFlashAlpha === 0) {
@@ -252,13 +269,17 @@ export class PlayerController {
     }
     this.flinchPitch = damp(this.flinchPitch, 0, 14, dt);
     this.flinchRoll = damp(this.flinchRoll, 0, 14, dt);
+    this.recoilPitch *= Math.exp(-16 * dt);
+    if (this.recoilPitch < 1e-5) {
+      this.recoilPitch = 0;
+    }
 
     if (movementLocked) {
       return;
     }
 
     // 2. Mouse look
-    const { dx, dy } = input.consumeMouseDelta();
+    const { dx, dy } = input.consumeMouseDelta(this.scratchMouseDelta);
     if (dx !== 0 || dy !== 0) {
       const sens = MOUSE_SENS_RAD * settings.sensitivity;
       this.yaw -= dx * sens;
@@ -314,13 +335,13 @@ export class PlayerController {
 
     const horizSpeed = Math.sqrt(this.vel.x * this.vel.x + this.vel.z * this.vel.z);
 
-    // 5. Gauntlet momentum-based slide initiation
+    // 5. Gauntlet momentum-based slide initiation (requires fresh crouch press edge)
     if (
       p.slideEnabled &&
       !this.sliding &&
       this.grounded &&
       this.slideCooldown <= 0 &&
-      (crouchPressed || (crouchHeld && sprintHeld)) &&
+      crouchPressed &&
       sprintHeld &&
       horizSpeed > 6.5
     ) {
@@ -476,6 +497,8 @@ export class PlayerController {
       colliderHeight,
       level.boxes,
       level.ramps,
+      this.scratchMoveResult,
+      this.scratchRampSlope,
     );
     this.grounded = moveRes.grounded;
 
@@ -650,6 +673,7 @@ export class PlayerController {
       maxDist,
       level.boxes,
       level.ramps,
+      this.scratchLeanHit,
     );
 
     let actualDist = Math.abs(desiredOffset);
@@ -690,6 +714,16 @@ export class PlayerController {
     this.audio?.playPlayerDamage();
   }
 
+  addCameraRecoil(deltaPitch: number, maxPitch = 0.08): void {
+    if (deltaPitch <= 0) return;
+    this.recoilPitch = Math.min(maxPitch, this.recoilPitch + deltaPitch);
+  }
+
+  heal(amount: number): void {
+    if (amount <= 0 || this.health <= 0) return;
+    this.health = Math.min(this.maxHealth, this.health + amount);
+  }
+
   healFull(): void {
     this.health = this.maxHealth;
     this.damageFlashAlpha = 0;
@@ -720,27 +754,55 @@ export class PlayerController {
     return this.damageAngleRad;
   }
 
-  getPosition(): Vec3Like {
+  getPosition(out?: Vec3Like): Vec3Like {
+    if (out) {
+      out.x = this.pos.x;
+      out.y = this.pos.y;
+      out.z = this.pos.z;
+      return out;
+    }
     return { x: this.pos.x, y: this.pos.y, z: this.pos.z };
   }
 
-  getVelocity(): Vec3Like {
+  getVelocity(out?: Vec3Like): Vec3Like {
+    if (out) {
+      out.x = this.vel.x;
+      out.y = this.vel.y;
+      out.z = this.vel.z;
+      return out;
+    }
     return { x: this.vel.x, y: this.vel.y, z: this.vel.z };
   }
 
-  getEyePosition(): Vec3Like {
+  getEyePosition(out?: Vec3Like): Vec3Like {
     const cosY = Math.cos(this.yaw);
     const sinY = Math.sin(this.yaw);
-    return {
-      x: this.pos.x + cosY * this.leanClampedOffset,
-      y: this.pos.y + this.eyeHeight,
-      z: this.pos.z - sinY * this.leanClampedOffset,
-    };
+    const ex = this.pos.x + cosY * this.leanClampedOffset;
+    const ey = this.pos.y + this.eyeHeight;
+    const ez = this.pos.z - sinY * this.leanClampedOffset;
+    if (out) {
+      out.x = ex;
+      out.y = ey;
+      out.z = ez;
+      return out;
+    }
+    return { x: ex, y: ey, z: ez };
   }
 
-  getViewEuler(): { pitch: number; yaw: number; roll: number } {
+  getViewEuler(out?: { pitch: number; yaw: number; roll: number }): {
+    pitch: number;
+    yaw: number;
+    roll: number;
+  } {
+    const pitch = clamp(this.pitch + this.flinchPitch + this.recoilPitch, -MAX_PITCH, MAX_PITCH);
+    if (out) {
+      out.pitch = pitch;
+      out.yaw = this.yaw;
+      out.roll = this.roll;
+      return out;
+    }
     return {
-      pitch: clamp(this.pitch + this.flinchPitch, -MAX_PITCH, MAX_PITCH),
+      pitch,
       yaw: this.yaw,
       roll: this.roll,
     };
@@ -774,9 +836,9 @@ export class PlayerController {
     return this.crouched;
   }
 
-  getCameraBasis(): PlayerCameraBasis {
+  getCameraBasis(out?: PlayerCameraBasis): PlayerCameraBasis {
     // Matches THREE.Euler(pitch, yaw, roll, 'YXZ')
-    const p = clamp(this.pitch + this.flinchPitch, -MAX_PITCH, MAX_PITCH);
+    const p = clamp(this.pitch + this.flinchPitch + this.recoilPitch, -MAX_PITCH, MAX_PITCH);
     const y = this.yaw;
     const r = this.roll;
 
@@ -801,6 +863,19 @@ export class PlayerController {
     const fx = -sy * cp;
     const fy = sp;
     const fz = -cy * cp;
+
+    if (out) {
+      out.forward.x = fx;
+      out.forward.y = fy;
+      out.forward.z = fz;
+      out.right.x = rx;
+      out.right.y = ry;
+      out.right.z = rz;
+      out.up.x = ux;
+      out.up.y = uy;
+      out.up.z = uz;
+      return out;
+    }
 
     return {
       forward: { x: fx, y: fy, z: fz },

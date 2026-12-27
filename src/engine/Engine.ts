@@ -11,12 +11,15 @@ import { InputManager } from './InputManager';
 import { createMaterialPalette, createSkyDome } from './Materials';
 import { ParticleSystem } from './Particles';
 import { raycastWorld } from './Physics';
-import { PlayerController } from './PlayerController';
+import { PlayerController, type PlayerCameraBasis } from './PlayerController';
 import {
   DEFAULT_RECORDS,
+  FOV_MAX,
+  FOV_MIN,
   RECORDS_STORAGE_KEY,
   type AppScreen,
   type GameMode,
+  type HitResult,
   type HudState,
   type IWeaponStateSnapshot,
   type LevelGeometryData,
@@ -95,6 +98,11 @@ function loadRecords(): PersonalBests {
         Number.isFinite(parsed.killhouseBestSec) &&
         parsed.killhouseBestSec > 0
           ? parsed.killhouseBestSec
+          : null,
+      killhouseBestSeed:
+        typeof parsed.killhouseBestSeed === 'number' &&
+        Number.isFinite(parsed.killhouseBestSeed)
+          ? Math.floor(parsed.killhouseBestSeed)
           : null,
       gauntletBestWave:
         typeof parsed.gauntletBestWave === 'number' &&
@@ -179,6 +187,7 @@ export class Engine {
   private screen: AppScreen = 'menu';
   private mode: GameMode = 'gauntlet';
   private killhouseRunCount = 0;
+  private currentKillhouseSeed = KILLHOUSE_SEED_BASE;
 
   private rafId: number | null = null;
   private lastRafTime = 0;
@@ -200,16 +209,61 @@ export class Engine {
   // Feedback / HUD state
   private hitmarkerAlpha = 0;
   private hitmarkerHeadshot = false;
-  private camRecoilPitch = 0;
   private replayReturnScreen: AppScreen = 'summary';
   private replayScopeAlpha = 0;
   private replayAdsProgress = 0;
   private replayPrevWeaponId: WeaponId = 'carbine';
   private debugAdsOverride: boolean | null = null;
 
-  // Scratch vectors to avoid per-frame allocations
+  // Scratch vectors & structs to avoid per-frame allocations
   private readonly tmpMuzzleLocal = new THREE.Vector3();
   private readonly tmpPixelBuf = new Uint8Array(4);
+  private readonly scratchPos: Vec3Like = { x: 0, y: 0, z: 0 };
+  private readonly scratchEye: Vec3Like = { x: 0, y: 0, z: 0 };
+  private readonly scratchShotDir: Vec3Like = { x: 0, y: 0, z: -1 };
+  private readonly scratchEuler = { pitch: 0, yaw: 0, roll: 0 };
+  private readonly scratchBasis: PlayerCameraBasis = {
+    forward: { x: 0, y: 0, z: -1 },
+    right: { x: 1, y: 0, z: 0 },
+    up: { x: 0, y: 1, z: 0 },
+  };
+  private readonly scratchWorldHit: HitResult = {
+    hit: false,
+    point: { x: 0, y: 0, z: 0 },
+    normal: { x: 0, y: 1, z: 0 },
+    distance: 0,
+  };
+  private readonly scratchEnemyHit: HitResult = {
+    hit: false,
+    point: { x: 0, y: 0, z: 0 },
+    normal: { x: 0, y: 1, z: 0 },
+    distance: 0,
+  };
+  private readonly scratchHud: HudState = {
+    mode: 'gauntlet',
+    timerSec: 0,
+    timerRunning: false,
+    targetsRemaining: 0,
+    targetsTotal: 0,
+    wave: 1,
+    kills: 0,
+    health: 100,
+    maxHealth: 100,
+    ammo: 5,
+    magSize: 5,
+    reloading: false,
+    weaponId: 'sniper',
+    spreadPx: 0,
+    adsProgress: 0,
+    scopeAlpha: 0,
+    hitmarkerAlpha: 0,
+    hitmarkerHeadshot: false,
+    damageFlashAlpha: 0,
+    damageAngleRad: null,
+    finishUnlocked: false,
+    waveBreathPrompt: false,
+    pointerLocked: false,
+  };
   private readonly unsubscribePointerLock: () => void;
 
   constructor(canvas: HTMLCanvasElement, uiRoot: HTMLElement) {
@@ -335,7 +389,7 @@ export class Engine {
           this.audio.setVolume(next.volume);
           this.ui.updateSettings(next);
           if (this.screen === 'playing') {
-            this.worldCamera.fov = clamp(next.fov, 60, 120);
+            this.worldCamera.fov = clamp(next.fov, FOV_MIN, FOV_MAX);
             this.worldCamera.updateProjectionMatrix();
           }
         },
@@ -361,8 +415,10 @@ export class Engine {
     this.ui.setScreen('menu');
     this.positionMenuCamera(0);
 
-    // Install deterministic debug/verification hook
-    this.installDebugHook();
+    // Install deterministic debug/verification hook in dev builds only
+    if (import.meta.env.DEV) {
+      this.installDebugHook();
+    }
   }
 
   public start(): void {
@@ -408,7 +464,6 @@ export class Engine {
     this.debugAdsOverride = null;
     this.hitmarkerAlpha = 0;
     this.hitmarkerHeadshot = false;
-    this.camRecoilPitch = 0;
     this.runTimeSec = 0;
     this.kills = 0;
     this.headshots = 0;
@@ -430,6 +485,7 @@ export class Engine {
     if (mode === 'killhouse') {
       const seed = KILLHOUSE_SEED_BASE + this.killhouseRunCount * 97;
       this.killhouseRunCount += 1;
+      this.currentKillhouseSeed = seed;
       const level = generateKillhouse(this.palette, seed);
       this.loadLevel(level);
       this.player.reset(level.playerSpawn, 'killhouse');
@@ -443,11 +499,11 @@ export class Engine {
       this.killhouseCtrl.reset(level);
       this.waveDirector.reset();
 
-      const basis = this.player.getCameraBasis();
+      const basis = this.player.getCameraBasis(this.scratchBasis);
       this.waveDirector.update(
         0,
         0,
-        this.player.getPosition(),
+        this.player.getPosition(this.scratchPos),
         basis.forward,
         level.enemySpawns,
         {
@@ -458,9 +514,10 @@ export class Engine {
             this.audio.playWaveChime();
           },
           onHealPlayer: () => {
-            this.player.healFull();
+            this.player.heal(35);
           },
         },
+        level.boxes,
       );
     }
 
@@ -578,6 +635,7 @@ export class Engine {
         this.records = {
           ...this.records,
           killhouseBestSec: timeSec,
+          killhouseBestSeed: this.currentKillhouseSeed,
         };
         saveRecords(this.records);
         this.ui.updateRecords(this.records);
@@ -614,6 +672,7 @@ export class Engine {
       shotsHit: this.shotsHit,
       victory,
       isNewBest,
+      seed: this.mode === 'killhouse' ? this.currentKillhouseSeed : undefined,
     };
 
     this.input.exitPointerLock();
@@ -658,6 +717,9 @@ export class Engine {
         break;
       }
     }
+    if (steps === 8 && this.simAccumulator >= FIXED_DT) {
+      this.simAccumulator = 0;
+    }
 
     if (this.screen !== 'playing') {
       return;
@@ -665,7 +727,6 @@ export class Engine {
 
     this.particles.update(dt);
     this.hitmarkerAlpha = Math.max(0, this.hitmarkerAlpha - dt * (this.hitmarkerHeadshot ? 2.9 : 4.2));
-    this.camRecoilPitch = this.camRecoilPitch * Math.exp(-16 * dt);
 
     if (this.mode === 'killhouse') {
       this.killhouseCtrl.updateVisuals(this.elapsedTime);
@@ -712,18 +773,22 @@ export class Engine {
       },
     );
 
-    const basis = this.player.getCameraBasis();
-    const eye = this.player.getEyePosition();
-    const playerPos = this.player.getPosition();
-    const playerEuler = this.player.getViewEuler();
+    const basis = this.player.getCameraBasis(this.scratchBasis);
+    const eye = this.player.getEyePosition(this.scratchEye);
+    const playerPos = this.player.getPosition(this.scratchPos);
+    const playerEuler = this.player.getViewEuler(this.scratchEuler);
 
     this.enemyManager.update(dt, {
       playerPos,
       playerEye: eye,
       playerYaw: playerEuler.yaw,
+      playerSprinting: this.player.isSprinting(),
+      playerSliding: this.player.isSliding(),
+      playerGrounded: this.player.isGrounded(),
       boxes: level.boxes,
       ramps: level.ramps,
-      raycastWorld: (o, d, maxDist) => raycastWorld(o, d, maxDist, level.boxes, level.ramps),
+      raycastWorld: (o, d, maxDist, out) =>
+        raycastWorld(o, d, maxDist, level.boxes, level.ramps, out ?? this.scratchWorldHit),
       waveNumber: this.mode === 'gauntlet' ? this.waveDirector.wave : 1,
       onTelegraph: (pan) => {
         this.audio.playEnemyTelegraph(pan);
@@ -734,8 +799,8 @@ export class Engine {
         this.replay.recordEvent({
           type: 'shot',
           time: this.runTimeSec,
-          start: { ...start },
-          end: { ...end },
+          start: { x: start.x, y: start.y, z: start.z },
+          end: { x: end.x, y: end.y, z: end.z },
           isEnemy: true,
         });
         this.replay.recordEvent({
@@ -775,9 +840,10 @@ export class Engine {
             this.audio.playWaveChime();
           },
           onHealPlayer: () => {
-            this.player.healFull();
+            this.player.heal(35);
           },
         },
+        level.boxes,
       );
     }
 
@@ -801,19 +867,20 @@ export class Engine {
 
     this.shotsFired += 1;
 
-    // Audio & recoil kick
+    // Sample eye and recoil-synced camera basis BEFORE adding this shot's recoil kick
+    const eye = this.player.getEyePosition(this.scratchEye);
+    const basis = this.player.getCameraBasis(this.scratchBasis);
+
+    // Audio & recoil kick (applied to PlayerController so next shot & camera match crosshair)
     if (weaponId === 'sniper') {
       this.audio.playSniperShot();
-      this.camRecoilPitch = Math.min(0.08, this.camRecoilPitch + 0.032);
+      this.player.addCameraRecoil(0.032, 0.08);
       this.replay.recordEvent({ type: 'audio', time: this.runTimeSec, cue: 'sniper' });
     } else {
       this.audio.playCarbineShot();
-      this.camRecoilPitch = Math.min(0.05, this.camRecoilPitch + 0.011);
+      this.player.addCameraRecoil(0.011, 0.05);
       this.replay.recordEvent({ type: 'audio', time: this.runTimeSec, cue: 'carbine' });
     }
-
-    const eye = this.player.getEyePosition();
-    const basis = this.player.getCameraBasis();
 
     // Uniform circular spread jitter in camera basis
     const r = spreadRad > 0 ? Math.sqrt(Math.random()) * spreadRad : 0;
@@ -828,11 +895,25 @@ export class Engine {
     dx *= invLen;
     dy *= invLen;
     dz *= invLen;
-    const dir: Vec3Like = { x: dx, y: dy, z: dz };
+    this.scratchShotDir.x = dx;
+    this.scratchShotDir.y = dy;
+    this.scratchShotDir.z = dz;
 
     // Intersect both world geometry and enemies; choose closest so cover blocks shots
-    const worldHit = raycastWorld(eye, dir, MAX_SHOT_DIST, level.boxes, level.ramps);
-    const enemyHit = this.enemyManager.raycastEnemies(eye, dir, MAX_SHOT_DIST);
+    const worldHit = raycastWorld(
+      eye,
+      this.scratchShotDir,
+      MAX_SHOT_DIST,
+      level.boxes,
+      level.ramps,
+      this.scratchWorldHit,
+    );
+    const enemyHit = this.enemyManager.raycastEnemies(
+      eye,
+      this.scratchShotDir,
+      MAX_SHOT_DIST,
+      this.scratchEnemyHit,
+    );
 
     const hitEnemy =
       enemyHit.hit &&
@@ -888,7 +969,7 @@ export class Engine {
         dmg,
         enemyHit.hitZone!,
         enemyHit.point,
-        dir,
+        this.scratchShotDir,
       );
 
       this.hitmarkerAlpha = 1;
@@ -909,6 +990,10 @@ export class Engine {
         this.kills += 1;
         if (res.isHeadshot) {
           this.headshots += 1;
+          // Gauntlet flow-state sustain: +15 HP on headshot kill
+          if (this.mode === 'gauntlet') {
+            this.player.heal(15);
+          }
         }
         this.replay.markKill(this.runTimeSec);
         const impulse: Vec3Like = { x: dx * 7.5, y: dy * 4.5 + 2.4, z: dz * 7.5 };
@@ -927,8 +1012,8 @@ export class Engine {
   }
 
   private recordCurrentReplayFrame(): void {
-    const eye = this.player.getEyePosition();
-    const euler = this.player.getViewEuler();
+    const eye = this.player.getEyePosition(this.scratchEye);
+    const euler = this.player.getViewEuler(this.scratchEuler);
     const w = this.weaponSystem.getSnapshot();
     const frame: ReplayFrame = {
       time: this.runTimeSec,
@@ -936,7 +1021,7 @@ export class Engine {
       py: eye.y,
       pz: eye.z,
       yaw: euler.yaw,
-      pitch: clamp(euler.pitch + this.camRecoilPitch, -Math.PI * 0.485, Math.PI * 0.485),
+      pitch: euler.pitch,
       roll: euler.roll,
       leanOffset: this.player.getLeanOffset(),
       fov: this.worldCamera.fov,
@@ -977,7 +1062,18 @@ export class Engine {
     this.worldCamera.updateProjectionMatrix();
     this.skyDome.position.copy(this.worldCamera.position);
 
-    this.enemyManager.applyReplaySnapshots(f.enemies);
+    const level = this.currentLevel;
+    this.scratchEye.x = f.px;
+    this.scratchEye.y = f.py;
+    this.scratchEye.z = f.pz;
+    this.enemyManager.applyReplaySnapshots(
+      f.enemies,
+      level
+        ? (o, d, maxDist, out) =>
+            raycastWorld(o, d, maxDist, level.boxes, level.ramps, out ?? this.scratchWorldHit)
+        : undefined,
+      this.scratchEye,
+    );
 
     const scopeAlpha = f.weaponId === 'sniper' ? computeSniperScopeAlpha(f.adsProgress) : 0;
     this.replayScopeAlpha = scopeAlpha;
@@ -1024,24 +1120,19 @@ export class Engine {
   }
 
   private syncLiveCameras(): void {
-    const eye = this.player.getEyePosition();
-    const euler = this.player.getViewEuler();
-    const baseFov = this.input.getSettings().fov;
+    const eye = this.player.getEyePosition(this.scratchEye);
+    const euler = this.player.getViewEuler(this.scratchEuler);
+    const baseFov = this.input.getSettingsReadonly().fov;
     const weaponFov = this.weaponSystem.getTargetFov(baseFov);
-    const dynamicFov = weaponFov + this.player.getFovOffset() * (1 - this.weaponSystem.getSnapshot().adsProgress);
+    const wSnap = this.weaponSystem.getSnapshot();
+    const dynamicFov = weaponFov + this.player.getFovOffset() * (1 - wSnap.adsProgress);
 
     this.worldCamera.position.set(eye.x, eye.y, eye.z);
-    this.worldCamera.rotation.set(
-      clamp(euler.pitch + this.camRecoilPitch, -Math.PI * 0.485, Math.PI * 0.485),
-      euler.yaw,
-      euler.roll,
-      'YXZ',
-    );
+    this.worldCamera.rotation.set(euler.pitch, euler.yaw, euler.roll, 'YXZ');
     this.worldCamera.fov = clamp(dynamicFov, 20, 125);
     this.worldCamera.updateProjectionMatrix();
     this.skyDome.position.copy(this.worldCamera.position);
 
-    const wSnap = this.weaponSystem.getSnapshot();
     this.weaponModels.applyState(
       wSnap,
       this.elapsedTime,
@@ -1059,40 +1150,39 @@ export class Engine {
       this.worldCamera.fov,
     );
 
-    const hud: HudState = {
-      mode: this.mode,
-      timerSec: this.mode === 'killhouse' ? this.killhouseCtrl.timerSec : this.runTimeSec,
-      timerRunning: this.mode === 'killhouse' ? this.killhouseCtrl.timerRunning : true,
-      targetsRemaining:
-        this.mode === 'killhouse'
-          ? this.killhouseCtrl.targetsRemaining
-          : this.enemyManager.getAliveCount(),
-      targetsTotal:
-        this.mode === 'killhouse'
-          ? this.killhouseCtrl.targetsTotal
-          : this.enemyManager.getTotalCount(),
-      wave: this.mode === 'gauntlet' ? this.waveDirector.wave : 1,
-      kills: this.kills,
-      health: this.player.getHealth(),
-      maxHealth: this.player.getMaxHealth(),
-      ammo: wSnap.ammo,
-      magSize: wSnap.magSize,
-      reloading: wSnap.reloading,
-      weaponId: wSnap.weaponId,
-      spreadPx,
-      adsProgress: wSnap.adsProgress,
-      scopeAlpha: wSnap.scopeAlpha,
-      hitmarkerAlpha: this.hitmarkerAlpha,
-      hitmarkerHeadshot: this.hitmarkerHeadshot,
-      damageFlashAlpha: this.player.getDamageFlashAlpha(),
-      damageAngleRad: this.player.getDamageAngleRad(),
-      finishUnlocked: this.mode === 'killhouse' ? this.killhouseCtrl.finishUnlocked : false,
-      waveBreathPrompt:
-        this.mode === 'gauntlet' &&
-        this.waveDirector.isWaveBreathActive() &&
-        this.replay.hasHighlight(),
-      pointerLocked: this.input.isPointerLocked(),
-    };
+    const hud = this.scratchHud;
+    hud.mode = this.mode;
+    hud.timerSec = this.mode === 'killhouse' ? this.killhouseCtrl.timerSec : this.runTimeSec;
+    hud.timerRunning = this.mode === 'killhouse' ? this.killhouseCtrl.timerRunning : true;
+    hud.targetsRemaining =
+      this.mode === 'killhouse'
+        ? this.killhouseCtrl.targetsRemaining
+        : this.enemyManager.getAliveCount();
+    hud.targetsTotal =
+      this.mode === 'killhouse'
+        ? this.killhouseCtrl.targetsTotal
+        : this.enemyManager.getTotalCount();
+    hud.wave = this.mode === 'gauntlet' ? this.waveDirector.wave : 1;
+    hud.kills = this.kills;
+    hud.health = this.player.getHealth();
+    hud.maxHealth = this.player.getMaxHealth();
+    hud.ammo = wSnap.ammo;
+    hud.magSize = wSnap.magSize;
+    hud.reloading = wSnap.reloading;
+    hud.weaponId = wSnap.weaponId;
+    hud.spreadPx = spreadPx;
+    hud.adsProgress = wSnap.adsProgress;
+    hud.scopeAlpha = wSnap.scopeAlpha;
+    hud.hitmarkerAlpha = this.hitmarkerAlpha;
+    hud.hitmarkerHeadshot = this.hitmarkerHeadshot;
+    hud.damageFlashAlpha = this.player.getDamageFlashAlpha();
+    hud.damageAngleRad = this.player.getDamageAngleRad();
+    hud.finishUnlocked = this.mode === 'killhouse' ? this.killhouseCtrl.finishUnlocked : false;
+    hud.waveBreathPrompt =
+      this.mode === 'gauntlet' &&
+      this.waveDirector.isWaveBreathActive() &&
+      this.replay.hasHighlight();
+    hud.pointerLocked = this.input.isPointerLocked();
     this.ui.updateHud(hud);
   }
 
@@ -1315,6 +1405,7 @@ export class Engine {
     this.weaponModels.dispose();
     this.skyDome.geometry.dispose();
     this.palette.dispose();
+    this.audio.dispose();
     this.input.dispose();
     this.ui.dispose();
     this.renderer.dispose();

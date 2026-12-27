@@ -17,6 +17,7 @@ export interface Settings {
 
 export interface PersonalBests {
   killhouseBestSec: number | null;
+  killhouseBestSeed?: number | null;
   gauntletBestWave: number;
   gauntletBestKills: number;
 }
@@ -31,6 +32,7 @@ export interface RunStats {
   shotsHit: number;
   victory: boolean;
   isNewBest: boolean;
+  seed?: number;
 }
 
 export interface Vec3Like {
@@ -89,6 +91,7 @@ export interface EnemySpawnPoint {
   archetype: EnemyArchetype;
   patrolOffset?: Vec3Like;
   coverHeight?: number;
+  spawnGraceSec?: number;
 }
 
 export interface LevelGeometryData {
@@ -220,6 +223,7 @@ export interface IAudioEngine {
   playPlayerDamage(): void;
   playFinishChime(): void;
   playWaveChime(): void;
+  dispose(): void;
 }
 
 export interface IParticleSystem {
@@ -245,6 +249,11 @@ export interface IWeaponStateSnapshot {
   muzzleFlash: number;
 }
 
+export const SENSITIVITY_MIN = 0.2;
+export const SENSITIVITY_MAX = 3.0;
+export const FOV_MIN = 70;
+export const FOV_MAX = 110;
+
 export const DEFAULT_SETTINGS: Settings = {
   sensitivity: 1.0,
   fov: 90,
@@ -258,6 +267,7 @@ export const RECORDS_STORAGE_KEY = 'snap_records_v1';
 
 export const DEFAULT_RECORDS: PersonalBests = {
   killhouseBestSec: null,
+  killhouseBestSeed: null,
   gauntletBestWave: 0,
   gauntletBestKills: 0,
 };

@@ -79,6 +79,8 @@ const WEAPON_SPECS: Record<WeaponId, WeaponSpec> = {
 
 export type WeaponState = 'idle' | 'bolting' | 'reloading';
 
+const SNIPER_ZERO_SPREAD_ADS = 0.815;
+
 export class WeaponSystem {
   private weaponId: WeaponId = 'carbine';
   private state: WeaponState = 'idle';
@@ -148,16 +150,16 @@ export class WeaponSystem {
   }
 
   private computeSpread(spec: WeaponSpec, input: WeaponInput): number {
-    // Sniper center-screen accuracy lock for COD-style quickscoping
-    if (this.weaponId === 'sniper' && this.adsProgress >= 0.78) {
+    // Sniper center-screen accuracy lock aligned with visible scope entry
+    if (this.weaponId === 'sniper' && this.adsProgress >= SNIPER_ZERO_SPREAD_ADS) {
       return 0.0;
     }
 
     const adsT = this.adsProgress;
     let base: number;
     if (this.weaponId === 'sniper') {
-      // Steep drop toward zero across 0 -> 0.78
-      const norm = Math.min(1, adsT / 0.78);
+      // Steep drop toward zero across 0 -> SNIPER_ZERO_SPREAD_ADS
+      const norm = Math.min(1, adsT / SNIPER_ZERO_SPREAD_ADS);
       base = spec.hipSpreadRad * (1 - norm) * (1 - norm);
     } else {
       base = spec.hipSpreadRad + (spec.adsSpreadRad - spec.hipSpreadRad) * adsT;
@@ -260,28 +262,27 @@ export class WeaponSystem {
       }
     } else if (this.state === 'bolting') {
       if (input.reloadPressed && this.ammo < spec.magSize) {
-        this.startReload(spec);
-      } else {
-        this.stateTimer += safeDt;
-        this.boltProgress = Math.min(1, this.stateTimer / spec.boltDuration);
+        this.pendingReloadAfterBolt = true;
+      }
+      this.stateTimer += safeDt;
+      this.boltProgress = Math.min(1, this.stateTimer / spec.boltDuration);
 
-        while (
-          this.boltCueIndex < spec.boltCueTimes.length &&
-          this.stateTimer >= spec.boltCueTimes[this.boltCueIndex]
-        ) {
-          hooks.onBoltStage?.(this.boltCueIndex as 0 | 1 | 2 | 3);
-          this.boltCueIndex++;
-        }
+      while (
+        this.boltCueIndex < spec.boltCueTimes.length &&
+        this.stateTimer >= spec.boltCueTimes[this.boltCueIndex]
+      ) {
+        hooks.onBoltStage?.(this.boltCueIndex as 0 | 1 | 2 | 3);
+        this.boltCueIndex++;
+      }
 
-        if (this.stateTimer >= spec.boltDuration) {
-          this.boltProgress = 0;
-          this.boltCueIndex = 0;
-          if (this.pendingReloadAfterBolt || this.ammo <= 0) {
-            this.startReload(spec);
-          } else {
-            this.state = 'idle';
-            this.stateTimer = 0;
-          }
+      if (this.stateTimer >= spec.boltDuration) {
+        this.boltProgress = 0;
+        this.boltCueIndex = 0;
+        if (this.pendingReloadAfterBolt || this.ammo <= 0) {
+          this.startReload(spec);
+        } else {
+          this.state = 'idle';
+          this.stateTimer = 0;
         }
       }
     } else {

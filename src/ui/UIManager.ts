@@ -1,10 +1,14 @@
-import type {
-  AppScreen,
-  GameMode,
-  HudState,
-  PersonalBests,
-  RunStats,
-  Settings,
+import {
+  FOV_MAX,
+  FOV_MIN,
+  SENSITIVITY_MAX,
+  SENSITIVITY_MIN,
+  type AppScreen,
+  type GameMode,
+  type HudState,
+  type PersonalBests,
+  type RunStats,
+  type Settings,
 } from '../engine/types';
 
 export interface UICallbacks {
@@ -180,6 +184,7 @@ export class UIManager {
   private readonly summaryScreen: HTMLDivElement;
 
   // Menu refs
+  private readonly killhouseBestLabelEl: HTMLSpanElement;
   private readonly killhouseBestEl: HTMLSpanElement;
   private readonly gauntletBestEl: HTMLSpanElement;
   private readonly menuSettingsOverlay: HTMLDivElement;
@@ -295,6 +300,7 @@ export class UIManager {
     // Main Menu
     const menuBuilt = this.buildMenuScreen();
     this.menuScreen = menuBuilt.screen;
+    this.killhouseBestLabelEl = menuBuilt.killhouseBestLabelEl;
     this.killhouseBestEl = menuBuilt.killhouseBestEl;
     this.gauntletBestEl = menuBuilt.gauntletBestEl;
     this.menuSettingsOverlay = menuBuilt.settingsOverlay;
@@ -600,7 +606,10 @@ export class UIManager {
       this.summaryPrimaryLabelEl.textContent = 'CLEAR TIME';
       this.summaryPrimaryValueEl.textContent = formatTime(stats.timeSec);
       this.summaryOutcomeEl.textContent = stats.victory ? 'COURSE CLEARED' : 'RUN INCOMPLETE';
-      this.summarySubLeftEl.textContent = 'TACTICAL CQB';
+      this.summarySubLeftEl.textContent =
+        stats.seed !== undefined
+          ? `SEED #${stats.seed} · ANY LAYOUT`
+          : 'TACTICAL CQB · ANY LAYOUT';
     }
 
     this.summaryKillsEl.textContent = String(Math.max(0, stats.kills));
@@ -621,15 +630,15 @@ export class UIManager {
     if (this.disposed) return;
     this.settings = { ...settings };
 
-    const sens = clamp(settings.sensitivity, 0.2, 3.0);
+    const sens = clamp(settings.sensitivity, SENSITIVITY_MIN, SENSITIVITY_MAX);
     this.sensitivitySlider.value = sens.toFixed(2);
     this.sensitivityValueEl.textContent = `${sens.toFixed(2)}×`;
-    setSliderFill(this.sensitivitySlider, sens, 0.2, 3.0);
+    setSliderFill(this.sensitivitySlider, sens, SENSITIVITY_MIN, SENSITIVITY_MAX);
 
-    const fov = Math.round(clamp(settings.fov, 70, 110));
+    const fov = Math.round(clamp(settings.fov, FOV_MIN, FOV_MAX));
     this.fovSlider.value = String(fov);
     this.fovValueEl.textContent = `${fov}°`;
-    setSliderFill(this.fovSlider, fov, 70, 110);
+    setSliderFill(this.fovSlider, fov, FOV_MIN, FOV_MAX);
 
     const volPct = Math.round(clamp(settings.volume, 0, 1) * 100);
     this.volumeSlider.value = String(volPct);
@@ -644,6 +653,10 @@ export class UIManager {
 
   public updateRecords(records: PersonalBests): void {
     if (this.disposed) return;
+    this.killhouseBestLabelEl.textContent =
+      records.killhouseBestSeed != null
+        ? `BEST · #${records.killhouseBestSeed}`
+        : 'BEST RUN (ANY)';
     this.killhouseBestEl.textContent =
       records.killhouseBestSec !== null ? formatTime(records.killhouseBestSec) : '--:--.--';
     this.gauntletBestEl.textContent =
@@ -689,18 +702,18 @@ export class UIManager {
     sensHead.appendChild(sensitivityValueEl);
     const sensitivitySlider = createEl('input', 'snap-slider');
     sensitivitySlider.type = 'range';
-    sensitivitySlider.min = '0.2';
-    sensitivitySlider.max = '3.0';
+    sensitivitySlider.min = String(SENSITIVITY_MIN);
+    sensitivitySlider.max = String(SENSITIVITY_MAX);
     sensitivitySlider.step = '0.05';
     sensitivitySlider.setAttribute('data-testid', 'slider-sensitivity');
     sensitivitySlider.setAttribute('aria-label', 'Mouse Sensitivity');
     sensRow.append(sensHead, sensitivitySlider);
 
     this.listen(sensitivitySlider, 'input', () => {
-      const value = clamp(parseFloat(sensitivitySlider.value), 0.2, 3.0);
+      const value = clamp(parseFloat(sensitivitySlider.value), SENSITIVITY_MIN, SENSITIVITY_MAX);
       this.settings.sensitivity = value;
       sensitivityValueEl.textContent = `${value.toFixed(2)}×`;
-      setSliderFill(sensitivitySlider, value, 0.2, 3.0);
+      setSliderFill(sensitivitySlider, value, SENSITIVITY_MIN, SENSITIVITY_MAX);
       this.callbacks.onSettingsChange({ sensitivity: value });
     });
 
@@ -712,18 +725,18 @@ export class UIManager {
     fovHead.appendChild(fovValueEl);
     const fovSlider = createEl('input', 'snap-slider');
     fovSlider.type = 'range';
-    fovSlider.min = '70';
-    fovSlider.max = '110';
+    fovSlider.min = String(FOV_MIN);
+    fovSlider.max = String(FOV_MAX);
     fovSlider.step = '1';
     fovSlider.setAttribute('data-testid', 'slider-fov');
     fovSlider.setAttribute('aria-label', 'FOV');
     fovRow.append(fovHead, fovSlider);
 
     this.listen(fovSlider, 'input', () => {
-      const value = Math.round(clamp(parseFloat(fovSlider.value), 70, 110));
+      const value = Math.round(clamp(parseFloat(fovSlider.value), FOV_MIN, FOV_MAX));
       this.settings.fov = value;
       fovValueEl.textContent = `${value}°`;
-      setSliderFill(fovSlider, value, 70, 110);
+      setSliderFill(fovSlider, value, FOV_MIN, FOV_MAX);
       this.callbacks.onSettingsChange({ fov: value });
     });
 
@@ -824,7 +837,8 @@ export class UIManager {
       createEl('span', 'snap-mode-card__desc', 'Tactical CQB · Q/E Lean · Carbine'),
     );
     const khSide = createEl('div', 'snap-mode-card__side');
-    khSide.appendChild(createEl('span', 'snap-mode-card__best-label', 'BEST'));
+    const killhouseBestLabelEl = createEl('span', 'snap-mode-card__best-label', 'BEST RUN');
+    khSide.appendChild(killhouseBestLabelEl);
     const killhouseBestEl = createEl('span', 'snap-mode-card__best-value', '--:--.--');
     khSide.appendChild(killhouseBestEl);
     khSide.appendChild(createArrowIcon());
@@ -901,7 +915,14 @@ export class UIManager {
 
     screen.append(top, center, bottom, settingsOverlay);
 
-    return { screen, killhouseBestEl, gauntletBestEl, settingsOverlay, settingsSlot };
+    return {
+      screen,
+      killhouseBestLabelEl,
+      killhouseBestEl,
+      gauntletBestEl,
+      settingsOverlay,
+      settingsSlot,
+    };
   }
 
   private buildHudScreen() {

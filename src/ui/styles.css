@@ -1509,3 +1509,74 @@ body {
     padding: 24px 22px;
   }
 }
+
+/* ==========================================================================
+   Fatal Startup / WebGL Error Boundary
+   ========================================================================== */
+
+.snap-fatal {
+  position: fixed;
+  inset: 0;
+  z-index: 9999;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 24px;
+  background: rgba(16, 18, 22, 0.92);
+  pointer-events: auto;
+}
+
+.snap-fatal__card {
+  width: min(520px, 100%);
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  padding: 30px 28px;
+  background: var(--snap-glass-strong);
+  border: 1px solid var(--snap-border);
+  border-top: 2px solid var(--snap-ochre);
+  backdrop-filter: blur(14px);
+  -webkit-backdrop-filter: blur(14px);
+  color: var(--snap-ivory);
+}
+
+.snap-fatal__eyebrow {
+  font-size: 0.62rem;
+  font-weight: 600;
+  letter-spacing: 0.28em;
+  text-transform: uppercase;
+  color: var(--snap-ochre);
+}
+
+.snap-fatal__title {
+  margin: 0;
+  font-size: 1.35rem;
+  font-weight: 600;
+  letter-spacing: 0.12em;
+  color: var(--snap-ivory);
+}
+
+.snap-fatal__desc {
+  margin: 0;
+  font-size: 0.85rem;
+  line-height: 1.55;
+  color: var(--snap-ivory-soft);
+}
+
+.snap-fatal__detail {
+  margin: 0;
+  padding: 10px 12px;
+  font-family: var(--snap-mono);
+  font-size: 0.72rem;
+  line-height: 1.45;
+  color: var(--snap-ivory-muted);
+  background: rgba(9, 11, 14, 0.65);
+  border: 1px solid var(--snap-border-subtle);
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.snap-fatal__btn {
+  align-self: flex-start;
+  margin-top: 4px;
+}

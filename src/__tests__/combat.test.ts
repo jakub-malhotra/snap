@@ -1,0 +1,197 @@
+import { describe, expect, it } from 'vitest';
+import { InputManager } from '../engine/InputManager';
+import { PlayerController } from '../engine/PlayerController';
+import type { ColliderBox } from '../engine/types';
+import { WeaponSystem } from '../weapons/WeaponSystem';
+
+function createMockInput() {
+  const down = new Set<string>();
+  const pressed = new Set<string>();
+  const settings = {
+    sensitivity: 1.0,
+    fov: 90,
+    volume: 0.7,
+    leanMode: 'hold' as const,
+    invertY: false,
+  };
+  const mock = {
+    isDown: (code: string) => down.has(code),
+    wasPressed: (code: string) => pressed.has(code),
+    consumeMouseDelta: (out?: { dx: number; dy: number }) => {
+      if (out) {
+        out.dx = 0;
+        out.dy = 0;
+        return out;
+      }
+      return { dx: 0, dy: 0 };
+    },
+    getSettings: () => ({ ...settings }),
+    getSettingsReadonly: () => settings,
+  };
+  return {
+    input: mock as unknown as InputManager,
+    setKey: (code: string, isDown: boolean, isPressed = false) => {
+      if (isDown) down.add(code);
+      else down.delete(code);
+      if (isPressed) pressed.add(code);
+      else pressed.delete(code);
+    },
+    clearPressed: () => pressed.clear(),
+  };
+}
+
+describe('Combat & Movement Fixes', () => {
+  const floor: ColliderBox = {
+    minX: -50,
+    minY: -1,
+    minZ: -50,
+    maxX: 50,
+    maxY: 0,
+    maxZ: 50,
+  };
+  const level = { boxes: [floor], ramps: [], jumpPads: [] };
+
+  it('includes camera recoil pitch in both getViewEuler() and getCameraBasis()', () => {
+    const player = new PlayerController(null);
+    player.reset({ position: { x: 0, y: 0, z: 0 }, yaw: 0 }, 'killhouse');
+
+    player.addCameraRecoil(0.04, 0.08);
+    const euler = player.getViewEuler();
+    const basis = player.getCameraBasis();
+
+    expect(euler.pitch).toBeCloseTo(0.04, 6);
+    expect(basis.forward.y).toBeCloseTo(Math.sin(euler.pitch), 6);
+    expect(basis.forward.z).toBeCloseTo(-Math.cos(euler.pitch), 6);
+  });
+
+  it('requires a fresh crouchPressed edge to initiate Gauntlet slides (no auto-chaining)', () => {
+    const { input, setKey, clearPressed } = createMockInput();
+    const player = new PlayerController(null);
+    player.reset({ position: { x: 0, y: 0, z: 0 }, yaw: 0 }, 'gauntlet');
+
+    // Accelerate while sprinting forward to > 6.5 m/s
+    setKey('KeyW', true);
+    setKey('ShiftLeft', true);
+    for (let i = 0; i < 60; i++) {
+      player.update(1 / 120, input, level);
+    }
+    expect(player.getSpeed()).toBeGreaterThan(6.5);
+
+    // Holding Ctrl without a fresh press edge must NOT start a slide
+    setKey('ControlLeft', true, false);
+    player.update(1 / 120, input, level);
+    expect(player.isSliding()).toBe(false);
+
+    // Fresh press edge starts slide
+    setKey('ControlLeft', true, true);
+    player.update(1 / 120, input, level);
+    clearPressed();
+    expect(player.isSliding()).toBe(true);
+
+    // Advance past slide duration + cooldown while keeping Ctrl + Shift held
+    for (let i = 0; i < 200; i++) {
+      player.update(1 / 120, input, level);
+    }
+    expect(player.isSliding()).toBe(false);
+  });
+
+  it('PlayerController.heal() clamps at maxHealth and does not revive dead players', () => {
+    const player = new PlayerController(null);
+    player.reset({ position: { x: 0, y: 0, z: 0 }, yaw: 0 }, 'gauntlet');
+
+    player.takeDamage(50);
+    expect(player.getHealth()).toBe(50);
+    player.heal(15);
+    expect(player.getHealth()).toBe(65);
+    player.heal(100);
+    expect(player.getHealth()).toBe(100);
+
+    player.takeDamage(120);
+    expect(player.getHealth()).toBe(0);
+    expect(player.isAlive()).toBe(false);
+    player.heal(35);
+    expect(player.getHealth()).toBe(0);
+  });
+
+  it('aligns sniper zero-spread lock to adsProgress >= 0.815', () => {
+    const weapon = new WeaponSystem('sniper');
+    const stepAds = (steps: number) => {
+      for (let i = 0; i < steps; i++) {
+        weapon.update(
+          0.01,
+          {
+            firePressed: false,
+            adsHeld: true,
+            reloadPressed: false,
+            speed: 0,
+            grounded: true,
+            sliding: false,
+          },
+          { onFire: () => {} },
+        );
+      }
+      return weapon.getSnapshot();
+    };
+
+    // adsTime = 0.18s -> 0.14s gives adsProgress ~ 0.778..0.79 (< 0.815)
+    const before = stepAds(14);
+    expect(before.adsProgress).toBeLessThan(0.815);
+    expect(before.spreadRad).toBeGreaterThan(0);
+
+    // 1 more 0.01s tick -> adsProgress ~ 0.833 (>= 0.815)
+    const locked = stepAds(1);
+    expect(locked.adsProgress).toBeGreaterThanOrEqual(0.815);
+    expect(locked.spreadRad).toBe(0);
+  });
+
+  it('queues sniper reload during bolt cycle without cancelling the bolt animation', () => {
+    const weapon = new WeaponSystem('sniper');
+
+    // Fire one round -> enters 'bolting' with 4/5 ammo
+    weapon.update(
+      0.01,
+      {
+        firePressed: true,
+        adsHeld: false,
+        reloadPressed: false,
+        speed: 0,
+        grounded: true,
+        sliding: false,
+      },
+      { onFire: () => {} },
+    );
+    expect(weapon.getState()).toBe('bolting');
+
+    // Press R mid-bolt -> stays in 'bolting' instead of cancelling immediately
+    weapon.update(
+      0.05,
+      {
+        firePressed: false,
+        adsHeld: false,
+        reloadPressed: true,
+        speed: 0,
+        grounded: true,
+        sliding: false,
+      },
+      { onFire: () => {} },
+    );
+    expect(weapon.getState()).toBe('bolting');
+
+    // Advance past boltDuration (0.86s) -> transitions automatically into 'reloading'
+    for (let i = 0; i < 10; i++) {
+      weapon.update(
+        0.1,
+        {
+          firePressed: false,
+          adsHeld: false,
+          reloadPressed: false,
+          speed: 0,
+          grounded: true,
+          sliding: false,
+        },
+        { onFire: () => {} },
+      );
+    }
+    expect(weapon.getState()).toBe('reloading');
+  });
+});

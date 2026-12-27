@@ -274,7 +274,7 @@ function isPointClearOfSolids(
   return true;
 }
 
-function nudgeToClearSpot(
+export function nudgeToClearSpot(
   preferred: Vec3Like,
   boxes: ColliderBox[],
   margin = 0.52,
@@ -282,6 +282,8 @@ function nudgeToClearSpot(
   if (isPointClearOfSolids(preferred.x, preferred.z, boxes, margin)) {
     return preferred;
   }
+
+  // Stage 1: Initial 24 probes
   const radii = [0.45, 0.85, 1.3];
   for (const r of radii) {
     for (let k = 0; k < 8; k++) {
@@ -293,7 +295,63 @@ function nudgeToClearSpot(
       }
     }
   }
-  return preferred;
+
+  // Stage 2: Wider probe rings at original margin
+  const wideRadii = [1.8, 2.4, 3.2];
+  for (const r of wideRadii) {
+    for (let k = 0; k < 16; k++) {
+      const ang = (k / 16) * Math.PI * 2;
+      const nx = preferred.x + Math.cos(ang) * r;
+      const nz = preferred.z + Math.sin(ang) * r;
+      if (isPointClearOfSolids(nx, nz, boxes, margin)) {
+        return { x: nx, y: preferred.y, z: nz };
+      }
+    }
+  }
+
+  // Stage 3: Retry with reduced clearance margin
+  const tightMargin = Math.min(margin, 0.36);
+  const tightRadii = [0.45, 0.85, 1.3, 1.8, 2.4];
+  for (const r of tightRadii) {
+    for (let k = 0; k < 12; k++) {
+      const ang = (k / 12) * Math.PI * 2;
+      const nx = preferred.x + Math.cos(ang) * r;
+      const nz = preferred.z + Math.sin(ang) * r;
+      if (isPointClearOfSolids(nx, nz, boxes, tightMargin)) {
+        return { x: nx, y: preferred.y, z: nz };
+      }
+    }
+  }
+
+  // Stage 4: Final iterative minimum-penetration XZ push-out so spawn never stays embedded
+  let px = preferred.x;
+  let pz = preferred.z;
+  for (let pass = 0; pass < 8; pass++) {
+    let pushed = false;
+    for (let i = 0; i < boxes.length; i++) {
+      const box = boxes[i];
+      if (box.maxY <= 0.25 || box.minY >= 2.2) continue;
+      if (
+        px + tightMargin > box.minX &&
+        px - tightMargin < box.maxX &&
+        pz + tightMargin > box.minZ &&
+        pz - tightMargin < box.maxZ
+      ) {
+        const penMinX = px - box.minX + tightMargin;
+        const penMaxX = box.maxX - px + tightMargin;
+        const penMinZ = pz - box.minZ + tightMargin;
+        const penMaxZ = box.maxZ - pz + tightMargin;
+        const minPen = Math.min(penMinX, penMaxX, penMinZ, penMaxZ);
+        if (minPen === penMinX) px -= penMinX;
+        else if (minPen === penMaxX) px += penMaxX;
+        else if (minPen === penMinZ) pz -= penMinZ;
+        else pz += penMaxZ;
+        pushed = true;
+      }
+    }
+    if (!pushed) break;
+  }
+  return { x: px, y: preferred.y, z: pz };
 }
 
 /**
@@ -620,6 +678,7 @@ export function generateKillhouse(palette: MaterialPalette, seed = 1337): LevelG
   );
   padMesh.rotation.x = -Math.PI * 0.5;
   padMesh.position.set(finishZone.center.x, 0.025, finishZone.center.z);
+  padMesh.userData.disposeMaterial = true;
   b.group.add(padMesh);
 
   const beaconMaterial = new THREE.MeshBasicMaterial({
@@ -631,6 +690,7 @@ export function generateKillhouse(palette: MaterialPalette, seed = 1337): LevelG
   });
   const beaconMesh = new THREE.Mesh(new THREE.BoxGeometry(1.1, 2.4, 1.1), beaconMaterial);
   beaconMesh.position.set(finishZone.center.x, 1.25, finishZone.center.z);
+  beaconMesh.userData.disposeMaterial = true;
   b.group.add(beaconMesh);
 
   const haloMaterial = new THREE.MeshBasicMaterial({
@@ -643,6 +703,7 @@ export function generateKillhouse(palette: MaterialPalette, seed = 1337): LevelG
   const haloMesh = new THREE.Mesh(new THREE.PlaneGeometry(2.8, 3.8), haloMaterial);
   haloMesh.rotation.x = -Math.PI * 0.5;
   haloMesh.position.set(finishZone.center.x, 0.18, finishZone.center.z);
+  haloMesh.userData.disposeMaterial = true;
   b.group.add(haloMesh);
 
   const beaconVisuals: KillhouseBeaconVisuals = {

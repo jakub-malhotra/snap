@@ -1,7 +1,11 @@
 import * as THREE from 'three';
 import { describe, expect, it } from 'vitest';
 import type { ColliderBox, MaterialPalette } from '../engine/types';
-import { generateKillhouse } from '../modes/KillhouseMode';
+import {
+  generateKillhouse,
+  nudgeToClearSpot,
+  type KillhouseBeaconVisuals,
+} from '../modes/KillhouseMode';
 
 function createStubPalette(): MaterialPalette {
   return {
@@ -106,5 +110,31 @@ describe('KillhouseMode - generateKillhouse', () => {
     const b = generateKillhouse(palette, 2002);
 
     expect(a.enemySpawns).not.toEqual(b.enemySpawns);
+  });
+
+  it('marks transient finish beacon meshes with userData.disposeMaterial = true', () => {
+    const palette = createStubPalette();
+    const level = generateKillhouse(palette, 1337);
+    const beacon = level.group.userData.finishBeacon as KillhouseBeaconVisuals;
+    expect(beacon).toBeDefined();
+    expect(beacon.padMesh.userData.disposeMaterial).toBe(true);
+    expect(beacon.beaconMesh.userData.disposeMaterial).toBe(true);
+    expect(beacon.haloMesh.userData.disposeMaterial).toBe(true);
+  });
+
+  it('nudgeToClearSpot escapes safely even when all 24 initial probes are blocked', () => {
+    // Solid slab spanning [-1.6, 1.6] x [-1.6, 1.6] covers all initial probe rings up to radius 1.3m
+    const blocker: ColliderBox = {
+      minX: -1.6,
+      minY: 0,
+      minZ: -1.6,
+      maxX: 1.6,
+      maxY: 3.0,
+      maxZ: 1.6,
+    };
+    const escaped = nudgeToClearSpot({ x: 0, y: 0, z: 0 }, [blocker], 0.52);
+    const outside =
+      Math.abs(escaped.x) >= 1.6 + 0.35 || Math.abs(escaped.z) >= 1.6 + 0.35;
+    expect(outside).toBe(true);
   });
 });

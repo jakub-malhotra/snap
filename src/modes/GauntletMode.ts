@@ -22,6 +22,8 @@ const MEZZ_Y = 4.0;
 const MEZZ_THICKNESS = 0.42;
 const WAVE_BREATH_DURATION = 2.5;
 const MAX_WAVE_ENEMIES = 20;
+const MIN_SPAWN_DISTANCE = 14.0;
+export const GAUNTLET_SPAWN_GRACE_SEC = 1.8;
 
 function yawToward(from: Vec3Like, to: Vec3Like): number {
   const dx = to.x - from.x;
@@ -406,12 +408,52 @@ export function generateGauntletArena(palette: MaterialPalette): LevelGeometryDa
   };
 }
 
-function selectOutOfFovSpawns(
+function isSpawnPosClear(
+  x: number,
+  y: number,
+  z: number,
+  boxes: readonly ColliderBox[],
+  margin = 0.45,
+): boolean {
+  if (Math.abs(x) > ARENA_HALF - 0.8 || Math.abs(z) > ARENA_HALF - 0.8) {
+    return false;
+  }
+
+  let hasDeckSupport = y < 1.5 || boxes.length === 0;
+  for (let i = 0; i < boxes.length; i++) {
+    const b = boxes[i];
+    if (
+      !hasDeckSupport &&
+      x >= b.minX + 0.35 &&
+      x <= b.maxX - 0.35 &&
+      z >= b.minZ + 0.35 &&
+      z <= b.maxZ - 0.35 &&
+      Math.abs(b.maxY - y) <= 0.25
+    ) {
+      hasDeckSupport = true;
+    }
+
+    if (b.maxY <= y + 0.1 || b.minY >= y + 1.75) continue;
+    if (
+      x + margin > b.minX &&
+      x - margin < b.maxX &&
+      z + margin > b.minZ &&
+      z - margin < b.maxZ
+    ) {
+      return false;
+    }
+  }
+
+  return hasDeckSupport;
+}
+
+export function selectOutOfFovSpawns(
   candidates: EnemySpawnPoint[],
   count: number,
   playerPos: Vec3Like,
   playerForward: Vec3Like,
   targetArchetype: 'rusher' | 'marksman',
+  boxes: readonly ColliderBox[] = [],
 ): EnemySpawnPoint[] {
   if (candidates.length === 0 || count <= 0) return [];
 
@@ -419,39 +461,75 @@ function selectOutOfFovSpawns(
   const fx = fwdLen > 1e-4 ? playerForward.x / fwdLen : 0;
   const fz = fwdLen > 1e-4 ? playerForward.z / fwdLen : -1;
 
-  const scored = candidates.map((sp, idx) => {
+  const evaluated = candidates.map((sp, idx) => {
     const dx = sp.position.x - playerPos.x;
     const dz = sp.position.z - playerPos.z;
     const dist = Math.hypot(dx, dz);
     const inv = dist > 1e-4 ? 1 / dist : 0;
-    const dot = (dx * fx + dz * fz) * inv; // -1 = directly behind player, +1 = directly ahead
-    const outOfFov = dot < 0.35;
-    // Lower score = preferred. Strongly favor out-of-FOV & comfortably distanced spawns.
-    const distPenalty = dist < 6.0 ? 2.5 : 0;
-    const fovPenalty = outOfFov ? 0 : 1.5 + dot * 0.7;
-    const score = fovPenalty + distPenalty + dot * 0.25 + (idx % 3) * 0.01;
-    return { sp, score };
+    const dot = (dx * fx + dz * fz) * inv; // -1 = directly behind, +1 = directly ahead
+    // Favor flanking / side-forward angles (dot ~= 0.15); avoid directly behind and dead-center front
+    const behindPenalty = dot < -0.45 ? (-0.45 - dot) * 3.5 : 0;
+    const frontCenterPenalty = dot > 0.75 ? (dot - 0.75) * 4.0 : 0;
+    const angleScore = Math.abs(dot - 0.15) * 1.4 + behindPenalty + frontCenterPenalty + (idx % 3) * 0.01;
+    return { sp, dist, angleScore };
   });
 
-  scored.sort((a, b) => a.score - b.score);
+  const farPool = evaluated.filter((c) => c.dist >= MIN_SPAWN_DISTANCE);
+  const scored = farPool.length > 0 ? farPool : evaluated;
+
+  if (farPool.length > 0) {
+    scored.sort((a, b) => a.angleScore - b.angleScore);
+  } else {
+    scored.sort((a, b) => b.dist - a.dist || a.angleScore - b.angleScore);
+  }
 
   const chosen: EnemySpawnPoint[] = [];
   for (let i = 0; i < count; i++) {
     const base = scored[i % scored.length].sp;
     const cycle = Math.floor(i / scored.length);
-    const offsetX = cycle === 0 ? 0 : Math.cos(cycle * 2.1 + i) * Math.min(1.6, cycle * 0.85);
-    const offsetZ = cycle === 0 ? 0 : Math.sin(cycle * 2.1 + i) * Math.min(1.6, cycle * 0.85);
-    const pos = {
-      x: base.position.x + offsetX,
+    let pos: Vec3Like = {
+      x: base.position.x,
       y: base.position.y,
-      z: base.position.z + offsetZ,
+      z: base.position.z,
     };
+
+    if (cycle >= 1) {
+      const baseAngle = cycle * 2.1 + i;
+      const radii = [Math.min(1.6, cycle * 0.85), 1.2, 2.0];
+      let found: Vec3Like | null = null;
+      let clearFallback: Vec3Like | null = null;
+
+      for (let ri = 0; ri < radii.length && !found; ri++) {
+        const radius = radii[ri];
+        for (let k = 0; k < 8; k++) {
+          const ang = baseAngle + (k / 8) * Math.PI * 2;
+          const nx = base.position.x + Math.cos(ang) * radius;
+          const nz = base.position.z + Math.sin(ang) * radius;
+          if (!isSpawnPosClear(nx, base.position.y, nz, boxes, 0.45)) continue;
+          if (!clearFallback) {
+            clearFallback = { x: nx, y: base.position.y, z: nz };
+          }
+          if (Math.hypot(nx - playerPos.x, nz - playerPos.z) >= MIN_SPAWN_DISTANCE) {
+            found = { x: nx, y: base.position.y, z: nz };
+            break;
+          }
+        }
+      }
+
+      if (found) {
+        pos = found;
+      } else if (clearFallback) {
+        pos = clearFallback;
+      }
+    }
+
     chosen.push({
       position: pos,
       yaw: yawToward(pos, playerPos),
       archetype: targetArchetype,
       patrolOffset: base.patrolOffset ? { ...base.patrolOffset } : undefined,
       coverHeight: base.coverHeight,
+      spawnGraceSec: GAUNTLET_SPAWN_GRACE_SEC,
     });
   }
   return chosen;
@@ -507,6 +585,7 @@ export class GauntletWaveDirector {
     playerForward: Vec3Like,
     spawnPool: EnemySpawnPoint[],
     callbacks: GauntletWaveCallbacks,
+    boxes: readonly ColliderBox[] = [],
   ): void {
     const safeDt = Math.max(0, dt);
 
@@ -525,12 +604,12 @@ export class GauntletWaveDirector {
     if (this.pendingSpawn) {
       this.pendingSpawn = false;
       this.waveActive = true;
-      const spawns = this.buildWaveSpawns(playerPos, playerForward, spawnPool);
+      const spawns = this.buildWaveSpawns(playerPos, playerForward, spawnPool, boxes);
       callbacks.onSpawnWave(spawns);
       return;
     }
 
-    // Detect wave clear -> initiate 2.5s calm inter-wave breath & full heal
+    // Detect wave clear -> initiate 2.5s calm inter-wave breath & flow-state sustain heal
     if (this.waveActive && aliveEnemies <= 0) {
       this.waveActive = false;
       this.waveBreathTimer = WAVE_BREATH_DURATION;
@@ -543,6 +622,7 @@ export class GauntletWaveDirector {
     playerPos: Vec3Like,
     playerForward: Vec3Like,
     spawnPool: EnemySpawnPoint[],
+    boxes: readonly ColliderBox[] = [],
   ): EnemySpawnPoint[] {
     if (spawnPool.length === 0) return [];
 
@@ -577,6 +657,7 @@ export class GauntletWaveDirector {
       playerPos,
       playerForward,
       'rusher',
+      boxes,
     );
     const marksmen = selectOutOfFovSpawns(
       effectivePerch,
@@ -584,6 +665,7 @@ export class GauntletWaveDirector {
       playerPos,
       playerForward,
       'marksman',
+      boxes,
     );
 
     return [...rushers, ...marksmen];

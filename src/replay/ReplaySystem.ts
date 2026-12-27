@@ -31,13 +31,25 @@ export class ReplaySystem {
   private count = 0;
 
   private events: ReplayEvent[] = [];
+  private eventsHead = 0;
   private kills: number[] = [];
+  private killsHead = 0;
 
   private playbackActive = false;
+  private hasPreparedWindow = false;
   private playbackStart = 0;
   private playbackEnd = 0;
   private playbackTime = 0;
   private nextEventIndex = 0;
+
+  // Reusable playback output buffers (zero-GC during slow-mo replay)
+  private readonly scratchFrame: ReplayFrame = createEmptyFrame();
+  private readonly scratchEnemyPool: EnemySnapshot[] = [];
+  private readonly scratchStep: ReplayPlaybackStep = {
+    frame: this.scratchFrame,
+    progress: 0,
+    done: false,
+  };
 
   constructor(capacity: number = DEFAULT_BUFFER_CAPACITY) {
     this.capacity = Math.max(2, Math.floor(capacity));
@@ -51,8 +63,11 @@ export class ReplaySystem {
     this.head = 0;
     this.count = 0;
     this.events.length = 0;
+    this.eventsHead = 0;
     this.kills.length = 0;
+    this.killsHead = 0;
     this.playbackActive = false;
+    this.hasPreparedWindow = false;
     this.playbackStart = 0;
     this.playbackEnd = 0;
     this.playbackTime = 0;
@@ -124,12 +139,13 @@ export class ReplaySystem {
     if (this.count === 0) {
       return false;
     }
-    return this.kills.length > 0 || this.count >= MIN_FRAMES_FOR_HIGHLIGHT;
+    return this.getKillCount() > 0 || this.count >= MIN_FRAMES_FOR_HIGHLIGHT;
   }
 
   public prepareHighlight(durationSec: number = DEFAULT_HIGHLIGHT_DURATION_SEC): boolean {
     if (this.count === 0) {
       this.playbackActive = false;
+      this.hasPreparedWindow = false;
       return false;
     }
 
@@ -141,9 +157,17 @@ export class ReplaySystem {
     let start: number;
     let end: number;
 
-    const validKills = this.kills.filter((k) => k >= oldestTime && k <= latestTime);
+    // Locate valid kill range [firstKillIdx, lastKillIdx] without allocating
+    let firstKillIdx = this.killsHead;
+    while (firstKillIdx < this.kills.length && this.kills[firstKillIdx] < oldestTime) {
+      firstKillIdx++;
+    }
+    let lastKillIdx = this.kills.length - 1;
+    while (lastKillIdx >= firstKillIdx && this.kills[lastKillIdx] > latestTime) {
+      lastKillIdx--;
+    }
 
-    if (validKills.length > 0) {
+    if (lastKillIdx >= firstKillIdx) {
       const scale = windowDur / DEFAULT_HIGHLIGHT_DURATION_SEC;
       const postPad = DEFAULT_POST_KILL_PAD_SEC * scale;
       const prePad = windowDur - postPad;
@@ -151,14 +175,14 @@ export class ReplaySystem {
       // Sliding 2.5s window maximizing kill count (ties broken by most recent)
       const scoreWin = Math.min(SCORE_WINDOW_SEC, windowDur);
       let bestCount = 0;
-      let bestEndKill = validKills[validKills.length - 1];
+      let bestEndKill = this.kills[lastKillIdx];
       let bestFirstKill = bestEndKill;
 
-      for (let i = 0; i < validKills.length; i++) {
-        const endK = validKills[i];
+      for (let i = firstKillIdx; i <= lastKillIdx; i++) {
+        const endK = this.kills[i];
         const minK = endK - scoreWin;
         let j = i;
-        while (j > 0 && validKills[j - 1] >= minK) {
+        while (j > firstKillIdx && this.kills[j - 1] >= minK) {
           j--;
         }
         const killCount = i - j + 1;
@@ -166,7 +190,7 @@ export class ReplaySystem {
         if (killCount >= bestCount) {
           bestCount = killCount;
           bestEndKill = endK;
-          bestFirstKill = validKills[j];
+          bestFirstKill = this.kills[j];
         }
       }
 
@@ -177,7 +201,7 @@ export class ReplaySystem {
         end = bestEndKill + afterBias;
         start = end - windowDur;
       } else {
-        const lastKill = validKills[validKills.length - 1];
+        const lastKill = this.kills[lastKillIdx];
         start = lastKill - prePad;
         end = lastKill + postPad;
       }
@@ -201,9 +225,10 @@ export class ReplaySystem {
     this.playbackEnd = end;
     this.playbackTime = start;
     this.playbackActive = true;
+    this.hasPreparedWindow = true;
 
     // Position event cursor at the first event inside or after playbackStart
-    this.nextEventIndex = 0;
+    this.nextEventIndex = this.eventsHead;
     while (
       this.nextEventIndex < this.events.length &&
       this.events[this.nextEventIndex].time < this.playbackStart
@@ -251,7 +276,10 @@ export class ReplaySystem {
       this.playbackActive = false;
     }
 
-    return { frame, progress, done };
+    this.scratchStep.frame = frame;
+    this.scratchStep.progress = progress;
+    this.scratchStep.done = done;
+    return this.scratchStep;
   }
 
   public stopPlayback(): void {
@@ -267,15 +295,15 @@ export class ReplaySystem {
   }
 
   public getEventCount(): number {
-    return this.events.length;
+    return Math.max(0, this.events.length - this.eventsHead);
   }
 
   public getKillCount(): number {
-    return this.kills.length;
+    return Math.max(0, this.kills.length - this.killsHead);
   }
 
   public getWindowBounds(): { start: number; end: number } | null {
-    if (!this.playbackActive && this.playbackEnd <= this.playbackStart && this.count === 0) {
+    if (!this.hasPreparedWindow) {
       return null;
     }
     return { start: this.playbackStart, end: this.playbackEnd };
@@ -292,33 +320,80 @@ export class ReplaySystem {
     }
     const oldestTime = this.getFrameAt(0).time;
 
-    let dropEvents = 0;
-    while (dropEvents < this.events.length && this.events[dropEvents].time < oldestTime) {
-      dropEvents++;
+    while (this.eventsHead < this.events.length && this.events[this.eventsHead].time < oldestTime) {
+      this.eventsHead++;
     }
-    if (dropEvents > 0) {
-      this.events.splice(0, dropEvents);
+    if (this.eventsHead >= 256 && this.eventsHead * 2 >= this.events.length) {
+      this.nextEventIndex = Math.max(0, this.nextEventIndex - this.eventsHead);
+      this.events = this.events.slice(this.eventsHead);
+      this.eventsHead = 0;
     }
 
-    let dropKills = 0;
-    while (dropKills < this.kills.length && this.kills[dropKills] < oldestTime) {
-      dropKills++;
+    while (this.killsHead < this.kills.length && this.kills[this.killsHead] < oldestTime) {
+      this.killsHead++;
     }
-    if (dropKills > 0) {
-      this.kills.splice(0, dropKills);
+    if (this.killsHead >= 256 && this.killsHead * 2 >= this.kills.length) {
+      this.kills = this.kills.slice(this.killsHead);
+      this.killsHead = 0;
     }
+  }
+
+  private getPooledEnemy(index: number): EnemySnapshot {
+    while (this.scratchEnemyPool.length <= index) {
+      this.scratchEnemyPool.push({
+        id: 0,
+        x: 0,
+        y: 0,
+        z: 0,
+        yaw: 0,
+        alive: false,
+        telegraphAlpha: 0,
+        legPhase: 0,
+        archetype: 'sentinel',
+      });
+    }
+    return this.scratchEnemyPool[index];
+  }
+
+  private copyFrameIntoScratch(src: ReplayFrame, overrideTime?: number): ReplayFrame {
+    const out = this.scratchFrame;
+    out.time = overrideTime ?? src.time;
+    out.px = src.px;
+    out.py = src.py;
+    out.pz = src.pz;
+    out.yaw = src.yaw;
+    out.pitch = src.pitch;
+    out.roll = src.roll;
+    out.leanOffset = src.leanOffset;
+    out.fov = src.fov;
+    out.weaponId = src.weaponId;
+    out.adsProgress = src.adsProgress;
+    out.recoilZ = src.recoilZ;
+    out.recoilPitch = src.recoilPitch;
+    out.boltProgress = src.boltProgress;
+    out.muzzleFlash = src.muzzleFlash;
+
+    const dstEnemies = out.enemies;
+    const n = src.enemies.length;
+    dstEnemies.length = n;
+    for (let i = 0; i < n; i++) {
+      const slot = this.getPooledEnemy(i);
+      copyEnemyInto(slot, src.enemies[i]);
+      dstEnemies[i] = slot;
+    }
+    return out;
   }
 
   private sampleFrame(timeSec: number): ReplayFrame {
     const n = this.count;
     const first = this.getFrameAt(0);
     if (n === 1 || timeSec <= first.time) {
-      return cloneFrame(first, timeSec);
+      return this.copyFrameIntoScratch(first, timeSec);
     }
 
     const last = this.getFrameAt(n - 1);
     if (timeSec >= last.time) {
-      return cloneFrame(last, timeSec);
+      return this.copyFrameIntoScratch(last, timeSec);
     }
 
     // Binary search for bracketing frames a.time <= timeSec <= b.time
@@ -338,24 +413,89 @@ export class ReplaySystem {
     const dt = b.time - a.time;
     const t = dt > 1e-6 ? Math.max(0, Math.min(1, (timeSec - a.time) / dt)) : 0;
 
-    return {
-      time: timeSec,
-      px: lerp(a.px, b.px, t),
-      py: lerp(a.py, b.py, t),
-      pz: lerp(a.pz, b.pz, t),
-      yaw: lerpAngle(a.yaw, b.yaw, t),
-      pitch: lerpAngle(a.pitch, b.pitch, t),
-      roll: lerpAngle(a.roll, b.roll, t),
-      leanOffset: lerp(a.leanOffset, b.leanOffset, t),
-      fov: lerp(a.fov, b.fov, t),
-      weaponId: t < 1 ? a.weaponId : b.weaponId,
-      adsProgress: lerp(a.adsProgress, b.adsProgress, t),
-      recoilZ: lerp(a.recoilZ, b.recoilZ, t),
-      recoilPitch: lerp(a.recoilPitch, b.recoilPitch, t),
-      boltProgress: lerp(a.boltProgress, b.boltProgress, t),
-      muzzleFlash: lerp(a.muzzleFlash, b.muzzleFlash, t),
-      enemies: interpolateEnemies(a.enemies, b.enemies, t),
-    };
+    const out = this.scratchFrame;
+    out.time = timeSec;
+    out.px = lerp(a.px, b.px, t);
+    out.py = lerp(a.py, b.py, t);
+    out.pz = lerp(a.pz, b.pz, t);
+    out.yaw = lerpAngle(a.yaw, b.yaw, t);
+    out.pitch = lerp(a.pitch, b.pitch, t);
+    out.roll = lerp(a.roll, b.roll, t);
+    out.leanOffset = lerp(a.leanOffset, b.leanOffset, t);
+    out.fov = lerp(a.fov, b.fov, t);
+    out.weaponId = t < 1 ? a.weaponId : b.weaponId;
+    out.adsProgress = lerp(a.adsProgress, b.adsProgress, t);
+    out.recoilZ = lerp(a.recoilZ, b.recoilZ, t);
+    out.recoilPitch = lerp(a.recoilPitch, b.recoilPitch, t);
+    out.boltProgress = lerp(a.boltProgress, b.boltProgress, t);
+    out.muzzleFlash = lerp(a.muzzleFlash, b.muzzleFlash, t);
+
+    this.interpolateEnemiesInto(a.enemies, b.enemies, t, out.enemies);
+    return out;
+  }
+
+  private interpolateEnemiesInto(
+    aList: EnemySnapshot[],
+    bList: EnemySnapshot[],
+    t: number,
+    out: EnemySnapshot[],
+  ): void {
+    if (aList.length === 0 && bList.length === 0) {
+      out.length = 0;
+      return;
+    }
+
+    let writeIdx = 0;
+    for (let i = 0; i < aList.length; i++) {
+      const a = aList[i];
+      // Fast path: aligned index match (most common case)
+      let b: EnemySnapshot | undefined =
+        i < bList.length && bList[i].id === a.id ? bList[i] : undefined;
+      if (!b) {
+        for (let j = 0; j < bList.length; j++) {
+          if (bList[j].id === a.id) {
+            b = bList[j];
+            break;
+          }
+        }
+      }
+
+      const slot = this.getPooledEnemy(writeIdx++);
+      if (b) {
+        slot.id = a.id;
+        slot.x = lerp(a.x, b.x, t);
+        slot.y = lerp(a.y, b.y, t);
+        slot.z = lerp(a.z, b.z, t);
+        slot.yaw = lerpAngle(a.yaw, b.yaw, t);
+        slot.alive = t < 1 ? a.alive : b.alive;
+        slot.telegraphAlpha = lerp(a.telegraphAlpha, b.telegraphAlpha, t);
+        slot.legPhase = lerp(a.legPhase, b.legPhase, t);
+        slot.archetype = a.archetype;
+      } else {
+        copyEnemyInto(slot, a);
+      }
+      out[writeIdx - 1] = slot;
+    }
+
+    if (t >= 1) {
+      for (let j = 0; j < bList.length; j++) {
+        const b = bList[j];
+        let exists = false;
+        for (let i = 0; i < aList.length; i++) {
+          if (aList[i].id === b.id) {
+            exists = true;
+            break;
+          }
+        }
+        if (!exists) {
+          const slot = this.getPooledEnemy(writeIdx++);
+          copyEnemyInto(slot, b);
+          out[writeIdx - 1] = slot;
+        }
+      }
+    }
+
+    out.length = writeIdx;
   }
 }
 
@@ -396,41 +536,6 @@ function copyEnemyInto(dst: EnemySnapshot, src: EnemySnapshot): void {
   dst.archetype = src.archetype;
 }
 
-function cloneEnemy(src: EnemySnapshot): EnemySnapshot {
-  return {
-    id: src.id,
-    x: src.x,
-    y: src.y,
-    z: src.z,
-    yaw: src.yaw,
-    alive: src.alive,
-    telegraphAlpha: src.telegraphAlpha,
-    legPhase: src.legPhase,
-    archetype: src.archetype,
-  };
-}
-
-function cloneFrame(src: ReplayFrame, overrideTime?: number): ReplayFrame {
-  return {
-    time: overrideTime ?? src.time,
-    px: src.px,
-    py: src.py,
-    pz: src.pz,
-    yaw: src.yaw,
-    pitch: src.pitch,
-    roll: src.roll,
-    leanOffset: src.leanOffset,
-    fov: src.fov,
-    weaponId: src.weaponId,
-    adsProgress: src.adsProgress,
-    recoilZ: src.recoilZ,
-    recoilPitch: src.recoilPitch,
-    boltProgress: src.boltProgress,
-    muzzleFlash: src.muzzleFlash,
-    enemies: src.enemies.map(cloneEnemy),
-  };
-}
-
 function cloneVec3(v: Vec3Like): Vec3Like {
   return { x: v.x, y: v.y, z: v.z };
 }
@@ -467,64 +572,4 @@ function cloneEvent(event: ReplayEvent): ReplayEvent {
         cue: event.cue,
       };
   }
-}
-
-function interpolateEnemies(
-  aList: EnemySnapshot[],
-  bList: EnemySnapshot[],
-  t: number,
-): EnemySnapshot[] {
-  if (aList.length === 0 && bList.length === 0) {
-    return [];
-  }
-
-  const out: EnemySnapshot[] = new Array<EnemySnapshot>(aList.length);
-  for (let i = 0; i < aList.length; i++) {
-    const a = aList[i];
-    // Fast path: aligned index match (most common case)
-    let b: EnemySnapshot | undefined =
-      i < bList.length && bList[i].id === a.id ? bList[i] : undefined;
-    if (!b) {
-      for (let j = 0; j < bList.length; j++) {
-        if (bList[j].id === a.id) {
-          b = bList[j];
-          break;
-        }
-      }
-    }
-
-    if (b) {
-      out[i] = {
-        id: a.id,
-        x: lerp(a.x, b.x, t),
-        y: lerp(a.y, b.y, t),
-        z: lerp(a.z, b.z, t),
-        yaw: lerpAngle(a.yaw, b.yaw, t),
-        alive: t < 1 ? a.alive : b.alive,
-        telegraphAlpha: lerp(a.telegraphAlpha, b.telegraphAlpha, t),
-        legPhase: lerp(a.legPhase, b.legPhase, t),
-        archetype: a.archetype,
-      };
-    } else {
-      out[i] = cloneEnemy(a);
-    }
-  }
-
-  if (t >= 1) {
-    for (let j = 0; j < bList.length; j++) {
-      const b = bList[j];
-      let exists = false;
-      for (let i = 0; i < aList.length; i++) {
-        if (aList[i].id === b.id) {
-          exists = true;
-          break;
-        }
-      }
-      if (!exists) {
-        out.push(cloneEnemy(b));
-      }
-    }
-  }
-
-  return out;
 }

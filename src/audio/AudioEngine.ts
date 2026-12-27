@@ -15,6 +15,7 @@ export class AudioEngine implements IAudioEngine {
   private noiseBuffer: AudioBuffer | null = null;
 
   private ambientGain: GainNode | null = null;
+  private readonly ambientNodes: AudioScheduledSourceNode[] = [];
   private ambientStarted = false;
   private ambientActive = false;
 
@@ -127,10 +128,11 @@ export class AudioEngine implements IAudioEngine {
     }
     try {
       const now = ctx.currentTime;
-      const targetFreq = active ? MASTER_LOWPASS_REPLAY_HZ : MASTER_LOWPASS_NORMAL_HZ;
+      const targetFreq = Math.max(20, active ? MASTER_LOWPASS_REPLAY_HZ : MASTER_LOWPASS_NORMAL_HZ);
+      const startFreq = Math.max(20, lowPass.frequency.value || MASTER_LOWPASS_NORMAL_HZ);
       const targetQ = active ? 1.2 : 0.707;
       lowPass.frequency.cancelScheduledValues(now);
-      lowPass.frequency.setValueAtTime(lowPass.frequency.value, now);
+      lowPass.frequency.setValueAtTime(startFreq, now);
       lowPass.frequency.exponentialRampToValueAtTime(targetFreq, now + 0.16);
       lowPass.Q.setTargetAtTime(targetQ, now, 0.06);
 
@@ -302,9 +304,9 @@ export class AudioEngine implements IAudioEngine {
       const now = ctx.currentTime;
       const jitter = 0.98 + Math.random() * 0.04;
 
-      // Supersonic crack
-      this.playFilteredNoise(ctx, now, 0.055, 'highpass', 1950 * jitter, 0.9, 0.54, 0.45);
-      this.playSweptNoise(ctx, now, 0.19, 'bandpass', 1500 * jitter, 280, 1.0, 0.48, 0.52);
+      // Supersonic crack (normalized layer gains sum to 0.94 < 1.0 before compressor)
+      this.playFilteredNoise(ctx, now, 0.055, 'highpass', 1950 * jitter, 0.9, 0.24, 0.45);
+      this.playSweptNoise(ctx, now, 0.19, 'bandpass', 1500 * jitter, 280, 1.0, 0.21, 0.52);
 
       // Resonant mid-body transient
       const bodyOsc = ctx.createOscillator();
@@ -319,7 +321,7 @@ export class AudioEngine implements IAudioEngine {
       bodyFilter.frequency.exponentialRampToValueAtTime(220, now + 0.18);
 
       bodyGain.gain.setValueAtTime(0.0001, now);
-      bodyGain.gain.linearRampToValueAtTime(0.24, now + 0.003);
+      bodyGain.gain.linearRampToValueAtTime(0.11, now + 0.003);
       bodyGain.gain.exponentialRampToValueAtTime(0.0001, now + 0.19);
 
       bodyOsc.connect(bodyFilter);
@@ -342,7 +344,7 @@ export class AudioEngine implements IAudioEngine {
       subOsc.frequency.exponentialRampToValueAtTime(31, now + 0.28);
 
       subGain.gain.setValueAtTime(0.0001, now);
-      subGain.gain.linearRampToValueAtTime(0.62, now + 0.005);
+      subGain.gain.linearRampToValueAtTime(0.28, now + 0.005);
       subGain.gain.exponentialRampToValueAtTime(0.0001, now + 0.34);
 
       subOsc.connect(subGain);
@@ -351,7 +353,7 @@ export class AudioEngine implements IAudioEngine {
       subOsc.stop(now + 0.36);
 
       // Architectural concrete room tail burst
-      this.playFilteredNoise(ctx, now + 0.025, 0.32, 'lowpass', 920, 0.7, 0.22, 0.78);
+      this.playFilteredNoise(ctx, now + 0.025, 0.32, 'lowpass', 920, 0.7, 0.10, 0.78);
     } catch {
       // Ignore synthesis errors.
     }
@@ -791,6 +793,63 @@ export class AudioEngine implements IAudioEngine {
     }
   }
 
+  public dispose(): void {
+    for (let i = 0; i < this.ambientNodes.length; i++) {
+      const node = this.ambientNodes[i];
+      try {
+        node.stop();
+      } catch {
+        // Ignore already-stopped nodes
+      }
+      try {
+        node.disconnect();
+      } catch {
+        // Ignore disconnect errors
+      }
+    }
+    this.ambientNodes.length = 0;
+    this.ambientStarted = false;
+    this.ambientActive = false;
+
+    const buses: Array<AudioNode | null> = [
+      this.ambientGain,
+      this.reverbSend,
+      this.reverbReturn,
+      this.replayLowPass,
+      this.masterGain,
+    ];
+    for (const node of buses) {
+      if (!node) continue;
+      try {
+        node.disconnect();
+      } catch {
+        // Ignore disconnect errors
+      }
+    }
+
+    this.ambientGain = null;
+    this.reverbSend = null;
+    this.reverbReturn = null;
+    this.replayLowPass = null;
+    this.masterGain = null;
+    this.noiseBuffer = null;
+
+    if (this.ctx) {
+      const ctx = this.ctx;
+      this.ctx = null;
+      if (ctx.state !== 'closed') {
+        try {
+          void ctx.close().catch(() => {
+            // Ignore close errors in restricted environments
+          });
+        } catch {
+          // Ignore synchronous close errors
+        }
+      }
+    }
+    this.initialized = false;
+  }
+
   private getContext(): AudioContext | null {
     if (!this.ctx || this.ctx.state === 'closed') {
       return null;
@@ -805,7 +864,6 @@ export class AudioEngine implements IAudioEngine {
     }
     if (ctx.state === 'suspended') {
       this.tryResume();
-      return null;
     }
     return ctx;
   }
@@ -874,10 +932,12 @@ export class AudioEngine implements IAudioEngine {
       osc.connect(oscGain);
       oscGain.connect(ambientGain);
       osc.start(now);
+      this.ambientNodes.push(osc);
     }
 
     airSrc.start(now);
     lfo.start(now);
+    this.ambientNodes.push(airSrc, lfo);
   }
 
   private createWhiteNoiseBuffer(ctx: AudioContext, durationSec: number): AudioBuffer {

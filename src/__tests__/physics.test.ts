@@ -321,5 +321,171 @@ describe('Physics', () => {
       expect(hit.distance).toBeCloseTo(6, 4);
       expect(hit.point.z).toBeCloseTo(-6, 4);
     });
+
+    it('returns immediate distance-0 hit for rays originating inside an AABB or ramp wedge', () => {
+      const box: ColliderBox = { minX: -2, minY: 0, minZ: -2, maxX: 2, maxY: 4, maxZ: 2 };
+      const insideBoxHit = raycastWorld({ x: 0, y: 1.5, z: 0 }, { x: 0, y: 0, z: -1 }, 50, [box], []);
+      expect(insideBoxHit.hit).toBe(true);
+      expect(insideBoxHit.distance).toBe(0);
+      expect(insideBoxHit.point).toEqual({ x: 0, y: 1.5, z: 0 });
+      expect(insideBoxHit.normal).toEqual({ x: 0, y: 0, z: 1 });
+
+      const ramp: ColliderRamp = {
+        minX: 0,
+        maxX: 4,
+        minZ: -2,
+        maxZ: 2,
+        lowY: 0,
+        highY: 4,
+        direction: '+x',
+      };
+      // At x = 3, ramp surface y = 3, so y = 1.0 is strictly inside the wedge
+      const insideRampHit = raycastWorld({ x: 3, y: 1.0, z: 0 }, { x: 1, y: 0, z: 0 }, 50, [], [ramp]);
+      expect(insideRampHit.hit).toBe(true);
+      expect(insideRampHit.distance).toBe(0);
+      expect(insideRampHit.point).toEqual({ x: 3, y: 1.0, z: 0 });
+
+      // Outward/tangent ray along floor surface (y = 0) must NOT falsely return a distance-0 hit
+      const tangentHit = raycastWorld({ x: 0, y: 0, z: 0 }, { x: 0, y: 0, z: -1 }, 50, [floor], []);
+      expect(tangentHit.hit).toBe(false);
+
+      // Ray leaving face outward from box boundary must NOT falsely return a distance-0 hit
+      const outwardHit = raycastWorld({ x: 2, y: 1.5, z: 0 }, { x: 1, y: 0, z: 0 }, 50, [box], []);
+      expect(outwardHit.hit).toBe(false);
+    });
+  });
+
+  describe('resolvePlayerMovement - ramp side/back collision and ceiling-guarded snap-up', () => {
+    const dirs: Array<ColliderRamp['direction']> = ['+x', '-x', '+z', '-z'];
+
+    it('blocks walking into ramp sides and vertical back walls for all 4 directions', () => {
+      for (const direction of dirs) {
+        const ramp: ColliderRamp = {
+          minX: 0,
+          maxX: 8,
+          minZ: 0,
+          maxZ: 4,
+          lowY: 0,
+          highY: 4,
+          direction,
+        };
+
+        if (direction === '+x' || direction === '-x') {
+          // Side wall at minZ = 0 (midpoint x = 4 has height 2.0 > 0)
+          const sidePos = { x: 4, y: 0, z: -0.2 };
+          const sideVel = { x: 0, y: 0, z: 4 };
+          resolvePlayerMovement(sidePos, sideVel, PLAYER_RADIUS, 1.8, [floor], [ramp]);
+          expect(sidePos.z).toBeCloseTo(-PLAYER_RADIUS, 4);
+          expect(sideVel.z).toBeCloseTo(0, 4);
+
+          // Back vertical wall at high end
+          const backX = direction === '+x' ? 8.2 : -0.2;
+          const backVx = direction === '+x' ? -4 : 4;
+          const backPos = { x: backX, y: 0, z: 2 };
+          const backVel = { x: backVx, y: 0, z: 0 };
+          resolvePlayerMovement(backPos, backVel, PLAYER_RADIUS, 1.8, [floor], [ramp]);
+          const expectedX = direction === '+x' ? 8 + PLAYER_RADIUS : -PLAYER_RADIUS;
+          expect(backPos.x).toBeCloseTo(expectedX, 4);
+          expect(backVel.x).toBeCloseTo(0, 4);
+        } else {
+          // Side wall at minX = 0 (midpoint z = 2 has height 2.0 > 0)
+          const sidePos = { x: -0.2, y: 0, z: 2 };
+          const sideVel = { x: 4, y: 0, z: 0 };
+          resolvePlayerMovement(sidePos, sideVel, PLAYER_RADIUS, 1.8, [floor], [ramp]);
+          expect(sidePos.x).toBeCloseTo(-PLAYER_RADIUS, 4);
+          expect(sideVel.x).toBeCloseTo(0, 4);
+
+          // Back vertical wall at high end
+          const backZ = direction === '+z' ? 4.2 : -0.2;
+          const backVz = direction === '+z' ? -4 : 4;
+          const backPos = { x: 4, y: 0, z: backZ };
+          const backVel = { x: 0, y: 0, z: backVz };
+          resolvePlayerMovement(backPos, backVel, PLAYER_RADIUS, 1.8, [floor], [ramp]);
+          const expectedZ = direction === '+z' ? 4 + PLAYER_RADIUS : -PLAYER_RADIUS;
+          expect(backPos.z).toBeCloseTo(expectedZ, 4);
+          expect(backVel.z).toBeCloseTo(0, 4);
+        }
+      }
+    });
+
+    it('allows smooth walk up a Gauntlet ramp onto the flush 4.0m mezzanine deck and back down', () => {
+      const ramp: ColliderRamp = {
+        minX: -16.0,
+        maxX: -5.0,
+        minZ: -19.5,
+        maxZ: -16.0,
+        lowY: 0,
+        highY: 4.0,
+        direction: '-x',
+      };
+      const mezzDeck: ColliderBox = {
+        minX: -24,
+        minY: 3.58,
+        minZ: -24,
+        maxX: -16,
+        maxY: 4.0,
+        maxZ: -16,
+      };
+      const boxes = [floor, mezzDeck];
+
+      // Walk from x = -4.2 (ground) up to x = -18.0 (mezzanine deck)
+      const pos = { x: -4.2, y: 0, z: -17.75 };
+      const vel = { x: -7.5, y: 0, z: 0 };
+      const dt = 1 / 120;
+      for (let i = 0; i < 240; i++) {
+        vel.y -= 21.5 * dt;
+        pos.x += vel.x * dt;
+        pos.y += vel.y * dt;
+        pos.z += vel.z * dt;
+        resolvePlayerMovement(pos, vel, PLAYER_RADIUS, 1.8, boxes, [ramp]);
+        if (pos.x <= -18.0) break;
+      }
+
+      expect(pos.x).toBeLessThanOrEqual(-18.0);
+      expect(pos.y).toBeCloseTo(4.0, 2);
+
+      // Walk back down from mezzanine onto ground
+      vel.x = 7.5;
+      vel.z = 0;
+      for (let i = 0; i < 260; i++) {
+        vel.y -= 21.5 * dt;
+        pos.x += vel.x * dt;
+        pos.y += vel.y * dt;
+        pos.z += vel.z * dt;
+        resolvePlayerMovement(pos, vel, PLAYER_RADIUS, 1.8, boxes, [ramp]);
+        if (pos.x >= -4.2) break;
+      }
+
+      expect(pos.x).toBeGreaterThanOrEqual(-4.2);
+      expect(pos.y).toBeCloseTo(0.0, 2);
+    });
+
+    it('blocks unsafe ramp snap-up and landingDown when overhead ceiling blocks headroom', () => {
+      const ramp: ColliderRamp = {
+        minX: 0,
+        maxX: 6,
+        minZ: -2,
+        maxZ: 2,
+        lowY: 0,
+        highY: 3,
+        direction: '+x',
+      };
+      // Low overhead ceiling at y = 1.9 leaves only 1.4m headroom above rampY = 0.5
+      const ceiling: ColliderBox = {
+        minX: -1,
+        minY: 1.9,
+        minZ: -3,
+        maxX: 6,
+        maxY: 2.5,
+        maxZ: 3,
+      };
+      const pos = { x: 1.0, y: 0.2, z: 0 };
+      const vel = { x: 0, y: -2.0, z: 0 };
+
+      resolvePlayerMovement(pos, vel, PLAYER_RADIUS, 1.8, [floor, ceiling], [ramp]);
+
+      // Should NOT snap up onto rampY = 0.5 because 0.5 + 1.8 = 2.3 > ceiling.minY (1.9)
+      expect(pos.y).toBeLessThan(0.45);
+    });
   });
 });

@@ -174,4 +174,37 @@ describe('ReplaySystem', () => {
       'audio@3.9',
     ]);
   });
+
+  it('returns null from getWindowBounds() before prepareHighlight() is called', () => {
+    const replay = new ReplaySystem(120);
+    expect(replay.getWindowBounds()).toBeNull();
+    for (let i = 0; i < 30; i++) {
+      replay.recordFrame(makeFrame(i * (1 / 60)));
+    }
+    expect(replay.getWindowBounds()).toBeNull();
+    expect(replay.prepareHighlight(0.5)).toBe(true);
+    expect(replay.getWindowBounds()).not.toBeNull();
+    replay.reset();
+    expect(replay.getWindowBounds()).toBeNull();
+  });
+
+  it('trims stale kills and events accurately via head-index compaction over >1000 frames', () => {
+    const replay = new ReplaySystem(120);
+    const dt = 1 / 60;
+    const totalFrames = 1100;
+
+    for (let i = 0; i < totalFrames; i++) {
+      const t = i * dt;
+      replay.recordFrame(makeFrame(t));
+      replay.markKill(t);
+      replay.recordEvent({ type: 'hitmarker', time: t, isHeadshot: i % 2 === 0 });
+    }
+
+    expect(replay.getFrameCount()).toBe(120);
+    expect(replay.getKillCount()).toBe(120);
+    expect(replay.getEventCount()).toBe(120);
+    expect(replay.prepareHighlight(1.0)).toBe(true);
+    const bounds = replay.getWindowBounds()!;
+    expect(bounds.end).toBeCloseTo((totalFrames - 1) * dt, 4);
+  });
 });

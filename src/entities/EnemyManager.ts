@@ -1,4 +1,5 @@
 import * as THREE from 'three';
+import { resolvePlayerMovement, type MoveResult } from '../engine/Physics';
 import type {
   ColliderBox,
   ColliderRamp,
@@ -37,18 +38,18 @@ const ARCHETYPE_STATS: Record<EnemyArchetype, EnemyStats> = {
   rusher: {
     hp: 85,
     moveSpeed: 6.0,
-    telegraphDuration: 0.45,
+    telegraphDuration: 0.90,
     recoverDuration: 0.62,
-    damage: 26,
+    damage: 18,
     detectRange: 64,
     preferredRange: 8.5,
   },
   marksman: {
     hp: 90,
     moveSpeed: 2.1,
-    telegraphDuration: 0.42,
+    telegraphDuration: 1.08,
     recoverDuration: 1.12,
-    damage: 42,
+    damage: 24,
     detectRange: 75,
     preferredRange: 26,
   },
@@ -62,6 +63,7 @@ interface EnemyEntity {
   x: number;
   y: number;
   z: number;
+  vy: number;
   yaw: number;
   hp: number;
   maxHp: number;
@@ -69,6 +71,7 @@ interface EnemyEntity {
 
   state: EnemyAIState;
   stateTimer: number;
+  spawnGraceTimer: number;
   telegraphDuration: number;
   telegraphAlpha: number;
   losLostTimer: number;
@@ -80,6 +83,7 @@ interface EnemyEntity {
 
   root: THREE.Group;
   bodyGroup: THREE.Group;
+  hitboxGroup: THREE.Group;
   headMesh: THREE.Mesh;
   leftLeg: THREE.Group;
   rightLeg: THREE.Group;
@@ -90,13 +94,23 @@ interface EnemyEntity {
   hitMeshes: THREE.Mesh[];
 }
 
+export type WorldRaycastFn = (
+  o: Vec3Like,
+  d: Vec3Like,
+  maxDist: number,
+  out?: HitResult,
+) => HitResult;
+
 export interface EnemyUpdateContext {
   playerPos: Vec3Like;
   playerEye: Vec3Like;
   playerYaw: number;
+  playerSprinting?: boolean;
+  playerSliding?: boolean;
+  playerGrounded?: boolean;
   boxes: ColliderBox[];
   ramps: ColliderRamp[];
-  raycastWorld: (o: Vec3Like, d: Vec3Like, maxDist: number) => HitResult;
+  raycastWorld: WorldRaycastFn;
   waveNumber?: number;
   onTelegraph?: (pan: number) => void;
   onFire?: (
@@ -113,6 +127,9 @@ const MUZZLE_LOCAL_X = 0.27;
 const MUZZLE_LOCAL_Y = 1.24;
 const MUZZLE_LOCAL_Z = 0.64;
 const ENEMY_RADIUS = 0.36;
+const ENEMY_HEIGHT = 1.75;
+const ENEMY_GRAVITY = 21.0;
+const PLAYER_HIT_CAPSULE_RADIUS = 0.42;
 
 export class EnemyManager {
   public readonly group: THREE.Group;
@@ -130,6 +147,7 @@ export class EnemyManager {
   private readonly sharedGeos: THREE.BufferGeometry[] = [];
   private readonly laserMat: THREE.LineBasicMaterial;
   private readonly gunAccentMat: THREE.MeshStandardMaterial;
+  private readonly hitboxMat: THREE.MeshBasicMaterial;
 
   private readonly headGeo: THREE.BufferGeometry;
   private readonly neckGeo: THREE.BufferGeometry;
@@ -148,6 +166,30 @@ export class EnemyManager {
   private readonly tmpNormalMat = new THREE.Matrix3();
   private readonly tmpMuzzle = new THREE.Vector3();
 
+  // Reusable zero-GC scratch buffers
+  private readonly rayTargets: THREE.Mesh[] = [];
+  private readonly scratchRayHits: THREE.Intersection[] = [];
+  private readonly scratchSeenIds = new Set<number>();
+  private readonly scratchVecA: Vec3Like = { x: 0, y: 0, z: 0 };
+  private readonly scratchVecB: Vec3Like = { x: 0, y: 0, z: 0 };
+  private readonly scratchVecC: Vec3Like = { x: 0, y: 0, z: 0 };
+  private readonly scratchVecD: Vec3Like = { x: 0, y: 0, z: 0 };
+  private readonly scratchSteerOut = { x: 0, z: 0 };
+  private readonly scratchEnemyPos: Vec3Like = { x: 0, y: 0, z: 0 };
+  private readonly scratchEnemyVel: Vec3Like = { x: 0, y: 0, z: 0 };
+  private readonly scratchSlope: Vec3Like = { x: 0, y: 1, z: 0 };
+  private readonly scratchMoveRes: MoveResult = {
+    grounded: false,
+    hitCeiling: false,
+    onRampSlope: null,
+  };
+  private readonly scratchWorldHit: HitResult = {
+    hit: false,
+    point: { x: 0, y: 0, z: 0 },
+    normal: { x: 0, y: 1, z: 0 },
+    distance: 0,
+  };
+
   constructor(palette: MaterialPalette, particles: IParticleSystem) {
     this.palette = palette;
     this.particles = particles;
@@ -165,6 +207,9 @@ export class EnemyManager {
       opacity: 0.78,
       depthWrite: false,
       blending: THREE.AdditiveBlending,
+    });
+    this.hitboxMat = new THREE.MeshBasicMaterial({
+      visible: false,
     });
 
     this.headGeo = this.trackGeo(new THREE.IcosahedronGeometry(0.18, 0));
@@ -205,70 +250,113 @@ export class EnemyManager {
     const bodyGroup = new THREE.Group();
     root.add(bodyGroup);
 
+    // Un-flinched hitbox group directly under root so visual hit-flinch never shifts hitboxes
+    const hitboxGroup = new THREE.Group();
+    root.add(hitboxGroup);
+
     const hitMeshes: THREE.Mesh[] = [];
-    const registerHitMesh = (mesh: THREE.Mesh, hitZone: HitZone) => {
-      mesh.userData = { enemyId: id, hitZone };
-      mesh.castShadow = true;
-      mesh.receiveShadow = true;
-      hitMeshes.push(mesh);
+    const registerHitMesh = (
+      geo: THREE.BufferGeometry,
+      hitZone: HitZone,
+      px: number,
+      py: number,
+      pz: number,
+      rx = 0,
+      ry = 0,
+      rz = 0,
+      sx = 1,
+      sy = 1,
+      sz = 1,
+    ) => {
+      const hm = new THREE.Mesh(geo, this.hitboxMat);
+      hm.position.set(px, py, pz);
+      if (rx !== 0 || ry !== 0 || rz !== 0) hm.rotation.set(rx, ry, rz);
+      if (sx !== 1 || sy !== 1 || sz !== 1) hm.scale.set(sx, sy, sz);
+      hm.userData = { enemyId: id, hitZone };
+      hm.castShadow = false;
+      hm.receiveShadow = false;
+      hitboxGroup.add(hm);
+      hitMeshes.push(hm);
     };
 
     // Lower body: pelvis + articulated stride legs (y: 0.0 -> 0.86)
     const pelvis = new THREE.Mesh(this.pelvisGeo, this.palette.enemyBody);
     pelvis.position.set(0, 0.82, 0);
-    registerHitMesh(pelvis, 'lower_body');
+    pelvis.castShadow = true;
+    pelvis.receiveShadow = true;
     bodyGroup.add(pelvis);
+    registerHitMesh(this.pelvisGeo, 'lower_body', 0, 0.82, 0);
 
     const leftLeg = new THREE.Group();
     leftLeg.position.set(-0.125, 0.76, 0);
     const leftLegMesh = new THREE.Mesh(this.legGeo, this.palette.enemyBody);
     leftLegMesh.position.set(0, -0.38, 0);
-    registerHitMesh(leftLegMesh, 'lower_body');
+    leftLegMesh.castShadow = true;
+    leftLegMesh.receiveShadow = true;
     leftLeg.add(leftLegMesh);
     bodyGroup.add(leftLeg);
+    registerHitMesh(this.legGeo, 'lower_body', -0.125, 0.38, 0);
 
     const rightLeg = new THREE.Group();
     rightLeg.position.set(0.125, 0.76, 0);
     const rightLegMesh = new THREE.Mesh(this.legGeo, this.palette.enemyBody);
     rightLegMesh.position.set(0, -0.38, 0);
-    registerHitMesh(rightLegMesh, 'lower_body');
+    rightLegMesh.castShadow = true;
+    rightLegMesh.receiveShadow = true;
     rightLeg.add(rightLegMesh);
     bodyGroup.add(rightLeg);
+    registerHitMesh(this.legGeo, 'lower_body', 0.125, 0.38, 0);
 
     // Upper torso: brutalist chest + broad shoulder slab + neck strut (y: 0.88 -> 1.44)
     const torso = new THREE.Mesh(this.torsoGeo, this.palette.enemyBody);
     torso.position.set(0, 1.13, 0);
+    let tsx = 1;
+    let tsy = 1;
+    let tsz = 1;
     if (point.archetype === 'rusher') {
-      torso.scale.set(0.95, 1.0, 1.06);
+      tsx = 0.95;
+      tsy = 1.0;
+      tsz = 1.06;
     } else if (point.archetype === 'marksman') {
-      torso.scale.set(0.88, 1.04, 0.92);
+      tsx = 0.88;
+      tsy = 1.04;
+      tsz = 0.92;
     }
-    registerHitMesh(torso, 'upper_torso');
+    torso.scale.set(tsx, tsy, tsz);
+    torso.castShadow = true;
+    torso.receiveShadow = true;
     bodyGroup.add(torso);
+    registerHitMesh(this.torsoGeo, 'upper_torso', 0, 1.13, 0, 0, 0, 0, tsx, tsy, tsz);
 
     const shoulders = new THREE.Mesh(this.shoulderGeo, this.palette.enemyBody);
     shoulders.position.set(0, 1.32, 0);
-    registerHitMesh(shoulders, 'upper_torso');
+    shoulders.castShadow = true;
+    shoulders.receiveShadow = true;
     bodyGroup.add(shoulders);
+    registerHitMesh(this.shoulderGeo, 'upper_torso', 0, 1.32, 0);
 
     const neck = new THREE.Mesh(this.neckGeo, this.gunAccentMat);
     neck.position.set(0, 1.42, 0);
     bodyGroup.add(neck);
 
-    // High-contrast faceted SNAP Crimson head clearly separated above shoulders (center y=1.59)
+    // High-contrast faceted SNAP Crimson head clearly separated above shoulders (center y=1.60)
     const headMesh = new THREE.Mesh(this.headGeo, this.palette.enemyHead);
     headMesh.position.set(0, 1.60, 0);
     headMesh.rotation.set(0.18, Math.PI * 0.25, 0.12);
-    registerHitMesh(headMesh, 'head');
+    headMesh.castShadow = true;
+    headMesh.receiveShadow = true;
     bodyGroup.add(headMesh);
+    registerHitMesh(this.headGeo, 'head', 0, 1.60, 0, 0.18, Math.PI * 0.25, 0.12);
 
     // Weapon arm (+Z local forward)
     const weaponArm = new THREE.Group();
     weaponArm.position.set(0.27, 1.24, 0.04);
     const armMesh = new THREE.Mesh(this.armGeo, this.palette.enemyBody);
     armMesh.position.set(0, 0, 0.18);
-    registerHitMesh(armMesh, 'upper_torso');
+    armMesh.castShadow = true;
+    armMesh.receiveShadow = true;
     weaponArm.add(armMesh);
+    registerHitMesh(this.armGeo, 'upper_torso', 0.27, 1.24, 0.22);
 
     const gunMesh = new THREE.Mesh(this.weaponGeo, this.gunAccentMat);
     gunMesh.position.set(0, 0.01, 0.42);
@@ -311,12 +399,14 @@ export class EnemyManager {
       x: point.position.x,
       y: point.position.y,
       z: point.position.z,
+      vy: 0,
       yaw: point.yaw,
       hp: stats.hp,
       maxHp: stats.hp,
       alive: true,
       state: 'idle',
       stateTimer: 0,
+      spawnGraceTimer: Math.max(0, point.spawnGraceSec ?? 0),
       telegraphDuration: stats.telegraphDuration,
       telegraphAlpha: 0,
       losLostTimer: 0,
@@ -327,6 +417,7 @@ export class EnemyManager {
       laserLength: 18,
       root,
       bodyGroup,
+      hitboxGroup,
       headMesh,
       leftLeg,
       rightLeg,
@@ -349,12 +440,30 @@ export class EnemyManager {
     }
   }
 
-  public raycastEnemies(origin: Vec3Like, dir: Vec3Like, maxDist: number): HitResult {
+  public raycastEnemies(
+    origin: Vec3Like,
+    dir: Vec3Like,
+    maxDist: number,
+    out?: HitResult,
+  ): HitResult {
     this.group.updateMatrixWorld(true);
     this.tmpOrigin.set(origin.x, origin.y, origin.z);
     this.tmpDir.set(dir.x, dir.y, dir.z);
     const len = this.tmpDir.length();
     if (len < 1e-6) {
+      if (out) {
+        out.hit = false;
+        out.point.x = origin.x;
+        out.point.y = origin.y;
+        out.point.z = origin.z;
+        out.normal.x = 0;
+        out.normal.y = 1;
+        out.normal.z = 0;
+        out.distance = maxDist;
+        out.enemyId = undefined;
+        out.hitZone = undefined;
+        return out;
+      }
       return {
         hit: false,
         point: { x: origin.x, y: origin.y, z: origin.z },
@@ -364,24 +473,36 @@ export class EnemyManager {
     }
     this.tmpDir.divideScalar(len);
 
-    // Filter only alive enemy hitbox meshes
-    const targets: THREE.Mesh[] = [];
+    // Filter only alive enemy hitbox meshes using reusable array
+    this.rayTargets.length = 0;
     for (let i = 0; i < this.enemies.length; i++) {
       const e = this.enemies[i];
       if (!e.alive || !e.root.visible) continue;
       for (let j = 0; j < e.hitMeshes.length; j++) {
-        targets.push(e.hitMeshes[j]);
+        this.rayTargets.push(e.hitMeshes[j]);
       }
     }
 
-    if (targets.length === 0) {
+    if (this.rayTargets.length === 0) {
+      const px = origin.x + this.tmpDir.x * maxDist;
+      const py = origin.y + this.tmpDir.y * maxDist;
+      const pz = origin.z + this.tmpDir.z * maxDist;
+      if (out) {
+        out.hit = false;
+        out.point.x = px;
+        out.point.y = py;
+        out.point.z = pz;
+        out.normal.x = 0;
+        out.normal.y = 1;
+        out.normal.z = 0;
+        out.distance = maxDist;
+        out.enemyId = undefined;
+        out.hitZone = undefined;
+        return out;
+      }
       return {
         hit: false,
-        point: {
-          x: origin.x + this.tmpDir.x * maxDist,
-          y: origin.y + this.tmpDir.y * maxDist,
-          z: origin.z + this.tmpDir.z * maxDist,
-        },
+        point: { x: px, y: py, z: pz },
         normal: { x: 0, y: 1, z: 0 },
         distance: maxDist,
       };
@@ -391,21 +512,34 @@ export class EnemyManager {
     this.raycaster.near = 0;
     this.raycaster.far = maxDist;
 
-    const hits = this.raycaster.intersectObjects(targets, false);
-    if (hits.length === 0) {
+    this.scratchRayHits.length = 0;
+    this.raycaster.intersectObjects(this.rayTargets, false, this.scratchRayHits);
+    if (this.scratchRayHits.length === 0) {
+      const px = origin.x + this.tmpDir.x * maxDist;
+      const py = origin.y + this.tmpDir.y * maxDist;
+      const pz = origin.z + this.tmpDir.z * maxDist;
+      if (out) {
+        out.hit = false;
+        out.point.x = px;
+        out.point.y = py;
+        out.point.z = pz;
+        out.normal.x = 0;
+        out.normal.y = 1;
+        out.normal.z = 0;
+        out.distance = maxDist;
+        out.enemyId = undefined;
+        out.hitZone = undefined;
+        return out;
+      }
       return {
         hit: false,
-        point: {
-          x: origin.x + this.tmpDir.x * maxDist,
-          y: origin.y + this.tmpDir.y * maxDist,
-          z: origin.z + this.tmpDir.z * maxDist,
-        },
+        point: { x: px, y: py, z: pz },
         normal: { x: 0, y: 1, z: 0 },
         distance: maxDist,
       };
     }
 
-    const best = hits[0];
+    const best = this.scratchRayHits[0];
     if (best.face) {
       this.tmpNormalMat.getNormalMatrix(best.object.matrixWorld);
       this.tmpNormal.copy(best.face.normal).applyMatrix3(this.tmpNormalMat).normalize();
@@ -414,6 +548,19 @@ export class EnemyManager {
     }
 
     const data = best.object.userData as { enemyId?: number; hitZone?: HitZone };
+    if (out) {
+      out.hit = true;
+      out.point.x = best.point.x;
+      out.point.y = best.point.y;
+      out.point.z = best.point.z;
+      out.normal.x = this.tmpNormal.x;
+      out.normal.y = this.tmpNormal.y;
+      out.normal.z = this.tmpNormal.z;
+      out.distance = best.distance;
+      out.enemyId = data.enemyId;
+      out.hitZone = data.hitZone;
+      return out;
+    }
     return {
       hit: true,
       point: { x: best.point.x, y: best.point.y, z: best.point.z },
@@ -492,8 +639,8 @@ export class EnemyManager {
   public update(dt: number, ctx: EnemyUpdateContext): void {
     const safeDt = Math.max(0, Math.min(0.1, dt));
     const wave = Math.max(1, ctx.waveNumber ?? 1);
-    // Subtle wave scaling: higher waves tighten telegraph & boost rusher speed slightly
-    const telegraphScale = Math.max(0.76, 1 - (wave - 1) * 0.03);
+    // Wave scaling: early waves give generous telegraphing; higher waves tighten down to 0.50s floor
+    const telegraphScale = Math.max(0.45, 1 - (wave - 1) * 0.06);
     const speedScale = Math.min(1.28, 1 + (wave - 1) * 0.035);
 
     const rightX = Math.cos(ctx.playerYaw);
@@ -502,6 +649,10 @@ export class EnemyManager {
     for (let i = 0; i < this.enemies.length; i++) {
       const e = this.enemies[i];
       if (!e.alive) continue;
+
+      if (e.spawnGraceTimer > 0) {
+        e.spawnGraceTimer = Math.max(0, e.spawnGraceTimer - safeDt);
+      }
 
       const stats = ARCHETYPE_STATS[e.archetype];
       const toPx = ctx.playerEye.x - e.x;
@@ -581,22 +732,30 @@ export class EnemyManager {
             }
           }
         } else {
-          // Killhouse sentinel: subtle tactical peek oscillation around spawn/patrolOffset
+          // Killhouse sentinel: tactical peek oscillation driven via velocity & collision
           e.peekPhase += safeDt * 1.15;
           const pxLen = Math.hypot(e.patrolOffset.x, e.patrolOffset.z);
           if (pxLen > 0.25) {
             const s = Math.sin(e.peekPhase) * 0.5 + 0.5;
-            e.x = e.spawnPos.x + e.patrolOffset.x * s;
-            e.z = e.spawnPos.z + e.patrolOffset.z * s;
+            const tx = e.spawnPos.x + e.patrolOffset.x * s;
+            const tz = e.spawnPos.z + e.patrolOffset.z * s;
+            const dtx = tx - e.x;
+            const dtz = tz - e.z;
+            const dtl = Math.hypot(dtx, dtz);
+            if (dtl > 0.01) {
+              const peekSpeed = Math.min(1.8, dtl / Math.max(safeDt, 1e-4));
+              moveVx = (dtx / dtl) * peekSpeed;
+              moveVz = (dtz / dtl) * peekSpeed;
+            }
           }
         }
 
         const readyTime = e.archetype === 'sentinel' ? 0.24 : e.archetype === 'rusher' ? 0.30 : 0.36;
-        if (hasLos && e.stateTimer >= readyTime) {
+        if (hasLos && e.spawnGraceTimer <= 0 && e.stateTimer >= readyTime) {
           e.state = 'telegraph';
           e.stateTimer = 0;
           e.losLostTimer = 0;
-          e.telegraphDuration = Math.max(0.32, stats.telegraphDuration * telegraphScale);
+          e.telegraphDuration = Math.max(0.50, stats.telegraphDuration * telegraphScale);
           ctx.onTelegraph?.(pan);
         }
       } else if (e.state === 'telegraph') {
@@ -628,15 +787,132 @@ export class EnemyManager {
           e.state = 'fire';
         }
       } else if (e.state === 'fire') {
-        if (hasLos) {
-          const muzzle = this.getMuzzleWorldPos(e, this.tmpMuzzle);
-          ctx.onFire?.(
-            { x: muzzle.x, y: muzzle.y, z: muzzle.z },
-            { x: ctx.playerEye.x, y: ctx.playerEye.y - 0.06, z: ctx.playerEye.z },
-            stats.damage,
-            { x: e.x, y: e.y + 1.1, z: e.z },
-            pan,
+        const muzzle = this.getMuzzleWorldPos(e, this.tmpMuzzle);
+        const targetX = ctx.playerEye.x;
+        const targetY = ctx.playerEye.y - 0.06;
+        const targetZ = ctx.playerEye.z;
+        const mdx = targetX - muzzle.x;
+        const mdy = targetY - muzzle.y;
+        const mdz = targetZ - muzzle.z;
+        const mDist = Math.hypot(mdx, mdy, mdz);
+        const mnx = mDist > 1e-4 ? mdx / mDist : 0;
+        const mny = mDist > 1e-4 ? mdy / mDist : 0;
+        const mnz = mDist > 1e-4 ? mdz / mDist : 1;
+
+        // Verify unobstructed LOS from the actual muzzle height before firing
+        const muzzleLos =
+          hasLos &&
+          this.checkLineOfSight(
+            muzzle.x,
+            muzzle.y,
+            muzzle.z,
+            mnx,
+            mny,
+            mnz,
+            mDist,
+            ctx.raycastWorld,
           );
+
+        if (muzzleLos) {
+          // Physical angular spread when player is sprinting, sliding, or airborne
+          let spreadRad = 0;
+          if (ctx.playerGrounded === false) spreadRad += 0.042;
+          if (ctx.playerSliding) spreadRad += 0.036;
+          else if (ctx.playerSprinting) spreadRad += 0.022;
+          spreadRad = Math.min(0.055, spreadRad);
+
+          let sdx = mnx;
+          let sdy = mny;
+          let sdz = mnz;
+          let endX = targetX;
+          let endY = targetY;
+          let endZ = targetZ;
+          let dealtDamage = stats.damage;
+
+          if (spreadRad > 0) {
+            // Orthonormal basis around aim direction
+            const upRefX = Math.abs(mny) > 0.9 ? 1 : 0;
+            const upRefY = Math.abs(mny) > 0.9 ? 0 : 1;
+            const upRefZ = 0;
+            let rX = mny * upRefZ - mnz * upRefY;
+            let rY = mnz * upRefX - mnx * upRefZ;
+            let rZ = mnx * upRefY - mny * upRefX;
+            const rLen = Math.hypot(rX, rY, rZ) || 1;
+            rX /= rLen;
+            rY /= rLen;
+            rZ /= rLen;
+            const uX = rY * mnz - rZ * mny;
+            const uY = rZ * mnx - rX * mnz;
+            const uZ = rX * mny - rY * mnx;
+
+            const jitterR = Math.sqrt(Math.random()) * spreadRad;
+            const theta = Math.random() * Math.PI * 2;
+            const jx = Math.cos(theta) * jitterR;
+            const jy = Math.sin(theta) * jitterR;
+            sdx = mnx + rX * jx + uX * jy;
+            sdy = mny + rY * jx + uY * jy;
+            sdz = mnz + rZ * jx + uZ * jy;
+            const sLen = Math.hypot(sdx, sdy, sdz) || 1;
+            sdx /= sLen;
+            sdy /= sLen;
+            sdz /= sLen;
+
+            const maxTrace = mDist + 6;
+            this.scratchVecA.x = muzzle.x;
+            this.scratchVecA.y = muzzle.y;
+            this.scratchVecA.z = muzzle.z;
+            this.scratchVecB.x = sdx;
+            this.scratchVecB.y = sdy;
+            this.scratchVecB.z = sdz;
+            const wallHit = ctx.raycastWorld(
+              this.scratchVecA,
+              this.scratchVecB,
+              maxTrace,
+              this.scratchWorldHit,
+            );
+            const traceDist = wallHit.hit ? wallHit.distance : maxTrace;
+
+            // Closest distance from jittered ray to player torso/eye segment
+            const playerDistSq = rayToSegmentDistSq(
+              muzzle.x,
+              muzzle.y,
+              muzzle.z,
+              sdx,
+              sdy,
+              sdz,
+              traceDist,
+              ctx.playerPos.x,
+              ctx.playerPos.y + 0.35,
+              ctx.playerPos.z,
+              ctx.playerEye.x,
+              ctx.playerEye.y,
+              ctx.playerEye.z,
+            );
+
+            if (playerDistSq <= PLAYER_HIT_CAPSULE_RADIUS * PLAYER_HIT_CAPSULE_RADIUS) {
+              const hitT = Math.min(traceDist, Math.max(0.2, mDist));
+              endX = muzzle.x + sdx * hitT;
+              endY = muzzle.y + sdy * hitT;
+              endZ = muzzle.z + sdz * hitT;
+              dealtDamage = stats.damage;
+            } else {
+              endX = muzzle.x + sdx * traceDist;
+              endY = muzzle.y + sdy * traceDist;
+              endZ = muzzle.z + sdz * traceDist;
+              dealtDamage = 0;
+            }
+          }
+
+          this.scratchVecA.x = muzzle.x;
+          this.scratchVecA.y = muzzle.y;
+          this.scratchVecA.z = muzzle.z;
+          this.scratchVecB.x = endX;
+          this.scratchVecB.y = endY;
+          this.scratchVecB.z = endZ;
+          this.scratchVecC.x = e.x;
+          this.scratchVecC.y = e.y + 1.1;
+          this.scratchVecC.z = e.z;
+          ctx.onFire?.(this.scratchVecA, this.scratchVecB, dealtDamage, this.scratchVecC, pan);
           e.state = 'recover';
           e.stateTimer = 0;
           e.telegraphAlpha = 0.85;
@@ -665,55 +941,53 @@ export class EnemyManager {
         }
       }
 
-      // Apply movement with wall avoidance & ramp/floor grounding
+      // Apply movement with wall avoidance, gravity, and shared ramp/AABB collision
+      let svx = 0;
+      let svz = 0;
       if (Math.abs(moveVx) > 0.01 || Math.abs(moveVz) > 0.01) {
         const steered = this.steerAroundWalls(e, moveVx, moveVz, ctx.raycastWorld);
-        const nextX = e.x + steered.x * safeDt;
-        const nextZ = e.z + steered.z * safeDt;
-        const resolved = this.resolveSimpleCollision(nextX, e.y, nextZ, ctx.boxes, ctx.ramps);
-        const moved = Math.hypot(resolved.x - e.x, resolved.z - e.z);
-        e.x = resolved.x;
-        e.y = resolved.y;
-        e.z = resolved.z;
+        svx = steered.x;
+        svz = steered.z;
+      }
+
+      e.vy -= ENEMY_GRAVITY * safeDt;
+      this.scratchEnemyPos.x = e.x + svx * safeDt;
+      this.scratchEnemyPos.y = e.y + e.vy * safeDt;
+      this.scratchEnemyPos.z = e.z + svz * safeDt;
+      this.scratchEnemyVel.x = svx;
+      this.scratchEnemyVel.y = e.vy;
+      this.scratchEnemyVel.z = svz;
+
+      resolvePlayerMovement(
+        this.scratchEnemyPos,
+        this.scratchEnemyVel,
+        ENEMY_RADIUS,
+        ENEMY_HEIGHT,
+        ctx.boxes,
+        ctx.ramps,
+        this.scratchMoveRes,
+        this.scratchSlope,
+      );
+
+      // Headless unit-test fallback when no floor box is supplied
+      if (ctx.boxes.length === 0 && this.scratchEnemyPos.y < 0) {
+        this.scratchEnemyPos.y = 0;
+        this.scratchEnemyVel.y = 0;
+      }
+
+      const moved = Math.hypot(this.scratchEnemyPos.x - e.x, this.scratchEnemyPos.z - e.z);
+      e.x = this.scratchEnemyPos.x;
+      e.y = this.scratchEnemyPos.y;
+      e.z = this.scratchEnemyPos.z;
+      e.vy = this.scratchEnemyVel.y;
+      if (moved > 0) {
         e.legPhase += moved * 2.8;
       }
 
       // Compute exact laser distance clamped to world / player
       if (e.telegraphAlpha > 0.02) {
         const muzzle = this.getMuzzleWorldPos(e, this.tmpMuzzle);
-        const ldx = ctx.playerEye.x - muzzle.x;
-        const ldy = ctx.playerEye.y - 0.08 - muzzle.y;
-        const ldz = ctx.playerEye.z - muzzle.z;
-        const lDist = Math.hypot(ldx, ldy, ldz);
-        let clampedDist = Math.max(0.5, lDist);
-        if (lDist > 0.5) {
-          const laserWorldHit = ctx.raycastWorld(
-            { x: muzzle.x, y: muzzle.y, z: muzzle.z },
-            { x: ldx / lDist, y: ldy / lDist, z: ldz / lDist },
-            lDist,
-          );
-          if (laserWorldHit.hit && laserWorldHit.distance < clampedDist) {
-            clampedDist = Math.max(0.2, laserWorldHit.distance);
-          }
-        }
-        e.laserLength = clampedDist;
-        const frac = lDist > 1e-4 ? clampedDist / lDist : 1;
-        const endX = muzzle.x + ldx * frac;
-        const endY = muzzle.y + ldy * frac;
-        const endZ = muzzle.z + ldz * frac;
-        // Inverse Y rotation to convert world endpoint to enemy-local coords
-        const sinY = Math.sin(e.yaw);
-        const cosY = Math.cos(e.yaw);
-        const relX = endX - e.x;
-        const relY = endY - e.y;
-        const relZ = endZ - e.z;
-        const lx = relX * cosY - relZ * sinY;
-        const lz = relX * sinY + relZ * cosY;
-        e.laserPositions[3] = lx;
-        e.laserPositions[4] = relY;
-        e.laserPositions[5] = lz;
-        const attr = e.laserLine.geometry.getAttribute('position') as THREE.BufferAttribute;
-        attr.needsUpdate = true;
+        this.updateLaserEndpoint(e, muzzle, ctx.playerEye.x, ctx.playerEye.y - 0.08, ctx.playerEye.z, ctx.raycastWorld);
       }
 
       // Decay non-lethal hit flinch
@@ -736,6 +1010,54 @@ export class EnemyManager {
     return out;
   }
 
+  private updateLaserEndpoint(
+    e: EnemyEntity,
+    muzzle: THREE.Vector3,
+    targetX: number,
+    targetY: number,
+    targetZ: number,
+    raycastWorld: WorldRaycastFn,
+  ): void {
+    const ldx = targetX - muzzle.x;
+    const ldy = targetY - muzzle.y;
+    const ldz = targetZ - muzzle.z;
+    const lDist = Math.hypot(ldx, ldy, ldz);
+    let clampedDist = Math.max(0.5, lDist);
+    if (lDist > 0.5) {
+      this.scratchVecA.x = muzzle.x;
+      this.scratchVecA.y = muzzle.y;
+      this.scratchVecA.z = muzzle.z;
+      this.scratchVecB.x = ldx / lDist;
+      this.scratchVecB.y = ldy / lDist;
+      this.scratchVecB.z = ldz / lDist;
+      const laserWorldHit = raycastWorld(
+        this.scratchVecA,
+        this.scratchVecB,
+        lDist,
+        this.scratchWorldHit,
+      );
+      if (laserWorldHit.hit && laserWorldHit.distance < clampedDist) {
+        clampedDist = Math.max(0.2, laserWorldHit.distance);
+      }
+    }
+    e.laserLength = clampedDist;
+    const frac = lDist > 1e-4 ? clampedDist / lDist : 1;
+    const endX = muzzle.x + ldx * frac;
+    const endY = muzzle.y + ldy * frac;
+    const endZ = muzzle.z + ldz * frac;
+    // Inverse Y rotation to convert world endpoint to enemy-local coords
+    const sinY = Math.sin(e.yaw);
+    const cosY = Math.cos(e.yaw);
+    const relX = endX - e.x;
+    const relY = endY - e.y;
+    const relZ = endZ - e.z;
+    e.laserPositions[3] = relX * cosY - relZ * sinY;
+    e.laserPositions[4] = relY;
+    e.laserPositions[5] = relX * sinY + relZ * cosY;
+    const attr = e.laserLine.geometry.getAttribute('position') as THREE.BufferAttribute;
+    attr.needsUpdate = true;
+  }
+
   private checkLineOfSight(
     ox: number,
     oy: number,
@@ -744,10 +1066,16 @@ export class EnemyManager {
     dy: number,
     dz: number,
     dist: number,
-    raycastWorld: (o: Vec3Like, d: Vec3Like, maxDist: number) => HitResult,
+    raycastWorld: WorldRaycastFn,
   ): boolean {
     if (dist < 0.35) return true;
-    const hit = raycastWorld({ x: ox, y: oy, z: oz }, { x: dx, y: dy, z: dz }, dist);
+    this.scratchVecA.x = ox;
+    this.scratchVecA.y = oy;
+    this.scratchVecA.z = oz;
+    this.scratchVecB.x = dx;
+    this.scratchVecB.y = dy;
+    this.scratchVecB.z = dz;
+    const hit = raycastWorld(this.scratchVecA, this.scratchVecB, dist, this.scratchWorldHit);
     return !hit.hit || hit.distance >= dist - 0.18;
   }
 
@@ -755,17 +1083,30 @@ export class EnemyManager {
     e: EnemyEntity,
     vx: number,
     vz: number,
-    raycastWorld: (o: Vec3Like, d: Vec3Like, maxDist: number) => HitResult,
+    raycastWorld: WorldRaycastFn,
   ): { x: number; z: number } {
     const speed = Math.hypot(vx, vz);
-    if (speed < 0.05) return { x: 0, z: 0 };
+    if (speed < 0.05) {
+      this.scratchSteerOut.x = 0;
+      this.scratchSteerOut.z = 0;
+      return this.scratchSteerOut;
+    }
     const nx = vx / speed;
     const nz = vz / speed;
     const probeDist = 1.6;
-    const origin = { x: e.x, y: e.y + 0.9, z: e.z };
+    this.scratchVecC.x = e.x;
+    this.scratchVecC.y = e.y + 0.9;
+    this.scratchVecC.z = e.z;
+    this.scratchVecD.x = nx;
+    this.scratchVecD.y = 0;
+    this.scratchVecD.z = nz;
 
-    const front = raycastWorld(origin, { x: nx, y: 0, z: nz }, probeDist);
-    if (!front.hit) return { x: vx, z: vz };
+    const front = raycastWorld(this.scratchVecC, this.scratchVecD, probeDist, this.scratchWorldHit);
+    if (!front.hit) {
+      this.scratchSteerOut.x = vx;
+      this.scratchSteerOut.z = vz;
+      return this.scratchSteerOut;
+    }
 
     // Test left & right 55° feelers to glide cleanly around brutalist slabs/pillars
     const cosA = Math.cos(0.95);
@@ -775,72 +1116,34 @@ export class EnemyManager {
     const rx = nx * cosA + nz * sinA;
     const rz = -nx * sinA + nz * cosA;
 
-    const hitL = raycastWorld(origin, { x: lx, y: 0, z: lz }, probeDist * 1.2);
-    const hitR = raycastWorld(origin, { x: rx, y: 0, z: rz }, probeDist * 1.2);
+    this.scratchVecD.x = lx;
+    this.scratchVecD.z = lz;
+    const hitL = raycastWorld(
+      this.scratchVecC,
+      this.scratchVecD,
+      probeDist * 1.2,
+      this.scratchWorldHit,
+    );
     const distL = hitL.hit ? hitL.distance : probeDist * 1.2;
+
+    this.scratchVecD.x = rx;
+    this.scratchVecD.z = rz;
+    const hitR = raycastWorld(
+      this.scratchVecC,
+      this.scratchVecD,
+      probeDist * 1.2,
+      this.scratchWorldHit,
+    );
     const distR = hitR.hit ? hitR.distance : probeDist * 1.2;
 
     if (distL >= distR) {
-      return { x: lx * speed, z: lz * speed };
+      this.scratchSteerOut.x = lx * speed;
+      this.scratchSteerOut.z = lz * speed;
+    } else {
+      this.scratchSteerOut.x = rx * speed;
+      this.scratchSteerOut.z = rz * speed;
     }
-    return { x: rx * speed, z: rz * speed };
-  }
-
-  private resolveSimpleCollision(
-    x: number,
-    y: number,
-    z: number,
-    boxes: ColliderBox[],
-    ramps: ColliderRamp[],
-  ): { x: number; y: number; z: number } {
-    let rx = x;
-    let rz = z;
-    let supportY = 0;
-
-    // Step-up onto ramps
-    for (let i = 0; i < ramps.length; i++) {
-      const r = ramps[i];
-      if (rx >= r.minX && rx <= r.maxX && rz >= r.minZ && rz <= r.maxZ) {
-        let t = 0;
-        if (r.direction === '+x') t = (rx - r.minX) / Math.max(0.001, r.maxX - r.minX);
-        else if (r.direction === '-x') t = (r.maxX - rx) / Math.max(0.001, r.maxX - r.minX);
-        else if (r.direction === '+z') t = (rz - r.minZ) / Math.max(0.001, r.maxZ - r.minZ);
-        else t = (r.maxZ - rz) / Math.max(0.001, r.maxZ - r.minZ);
-        const ry = r.lowY + (r.highY - r.lowY) * Math.max(0, Math.min(1, t));
-        if (ry <= y + 0.55 && ry > supportY) {
-          supportY = ry;
-        }
-      }
-    }
-
-    // Push out of solid boxes & support on top decks
-    for (let i = 0; i < boxes.length; i++) {
-      const b = boxes[i];
-      if (rx + ENEMY_RADIUS <= b.minX || rx - ENEMY_RADIUS >= b.maxX) continue;
-      if (rz + ENEMY_RADIUS <= b.minZ || rz - ENEMY_RADIUS >= b.maxZ) continue;
-
-      // Support deck surface below enemy feet + step clearance
-      if (b.maxY <= y + 0.45 && b.maxY > supportY && rx >= b.minX && rx <= b.maxX && rz >= b.minZ && rz <= b.maxZ) {
-        supportY = b.maxY;
-        continue;
-      }
-
-      if (y + 1.75 <= b.minY || y + 0.45 >= b.maxY) continue;
-
-      // Resolve along minimum penetration axis in XZ
-      const penLeft = rx + ENEMY_RADIUS - b.minX;
-      const penRight = b.maxX - (rx - ENEMY_RADIUS);
-      const penFront = rz + ENEMY_RADIUS - b.minZ;
-      const penBack = b.maxZ - (rz - ENEMY_RADIUS);
-      const minPen = Math.min(penLeft, penRight, penFront, penBack);
-
-      if (minPen === penLeft) rx -= penLeft;
-      else if (minPen === penRight) rx += penRight;
-      else if (minPen === penFront) rz -= penFront;
-      else rz += penBack;
-    }
-
-    return { x: rx, y: supportY, z: rz };
+    return this.scratchSteerOut;
   }
 
   private syncVisuals(e: EnemyEntity, customLaserEnd: boolean): void {
@@ -920,15 +1223,19 @@ export class EnemyManager {
     return out;
   }
 
-  public applyReplaySnapshots(snapshots: EnemySnapshot[]): void {
+  public applyReplaySnapshots(
+    snapshots: EnemySnapshot[],
+    raycastWorld?: WorldRaycastFn,
+    playerEye?: Vec3Like,
+  ): void {
     if (this.savedLiveSnapshots === null) {
       this.savedLiveSnapshots = this.getSnapshots();
     }
 
-    const seenIds = new Set<number>();
+    this.scratchSeenIds.clear();
     for (let i = 0; i < snapshots.length; i++) {
       const snap = snapshots[i];
-      seenIds.add(snap.id);
+      this.scratchSeenIds.add(snap.id);
       const e = this.enemyById.get(snap.id);
       if (!e) continue;
 
@@ -940,14 +1247,43 @@ export class EnemyManager {
       e.telegraphAlpha = snap.telegraphAlpha;
       e.legPhase = snap.legPhase;
       e.flinchTimer = 0;
-      e.laserLength = 18;
-      this.syncVisuals(e, false);
+
+      let customLaserEnd = false;
+      if (e.alive && e.telegraphAlpha > 0.02 && raycastWorld) {
+        const muzzle = this.getMuzzleWorldPos(e, this.tmpMuzzle);
+        if (playerEye) {
+          this.updateLaserEndpoint(
+            e,
+            muzzle,
+            playerEye.x,
+            playerEye.y - 0.08,
+            playerEye.z,
+            raycastWorld,
+          );
+          customLaserEnd = true;
+        } else {
+          const fx = Math.sin(e.yaw);
+          const fz = Math.cos(e.yaw);
+          this.scratchVecA.x = muzzle.x;
+          this.scratchVecA.y = muzzle.y;
+          this.scratchVecA.z = muzzle.z;
+          this.scratchVecB.x = fx;
+          this.scratchVecB.y = 0;
+          this.scratchVecB.z = fz;
+          const hit = raycastWorld(this.scratchVecA, this.scratchVecB, 18, this.scratchWorldHit);
+          e.laserLength = hit.hit ? Math.max(0.2, hit.distance) : 18;
+        }
+      } else {
+        e.laserLength = 18;
+      }
+
+      this.syncVisuals(e, customLaserEnd);
     }
 
     // Hide any enemies absent from the replay frame
     for (let i = 0; i < this.enemies.length; i++) {
       const e = this.enemies[i];
-      if (!seenIds.has(e.id)) {
+      if (!this.scratchSeenIds.has(e.id)) {
         e.root.visible = false;
         e.laserLine.visible = false;
         e.glintMesh.visible = false;
@@ -983,7 +1319,44 @@ export class EnemyManager {
     this.sharedGeos.length = 0;
     this.laserMat.dispose();
     this.gunAccentMat.dispose();
+    this.hitboxMat.dispose();
   }
+}
+
+function rayToSegmentDistSq(
+  ox: number,
+  oy: number,
+  oz: number,
+  dx: number,
+  dy: number,
+  dz: number,
+  maxDist: number,
+  ax: number,
+  ay: number,
+  az: number,
+  bx: number,
+  by: number,
+  bz: number,
+): number {
+  let minDistSq = Infinity;
+  // Sample 5 points along player vertical capsule segment (feet+0.35 -> eye)
+  for (let i = 0; i <= 4; i++) {
+    const f = i * 0.25;
+    const px = ax + (bx - ax) * f;
+    const py = ay + (by - ay) * f;
+    const pz = az + (bz - az) * f;
+    const tRaw = (px - ox) * dx + (py - oy) * dy + (pz - oz) * dz;
+    const t = tRaw < 0 ? 0 : tRaw > maxDist ? maxDist : tRaw;
+    const cx = ox + dx * t;
+    const cy = oy + dy * t;
+    const cz = oz + dz * t;
+    const ex = px - cx;
+    const ey = py - cy;
+    const ez = pz - cz;
+    const dSq = ex * ex + ey * ey + ez * ez;
+    if (dSq < minDistSq) minDistSq = dSq;
+  }
+  return minDistSq;
 }
 
 function rotateTowardAngle(current: number, target: number, maxStep: number): number {

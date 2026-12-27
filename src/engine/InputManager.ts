@@ -1,4 +1,12 @@
-import { DEFAULT_SETTINGS, SETTINGS_STORAGE_KEY, type Settings } from './types';
+import {
+  DEFAULT_SETTINGS,
+  FOV_MAX,
+  FOV_MIN,
+  SENSITIVITY_MAX,
+  SENSITIVITY_MIN,
+  SETTINGS_STORAGE_KEY,
+  type Settings,
+} from './types';
 
 const MAX_MOUSE_DELTA = 250;
 
@@ -20,11 +28,11 @@ function sanitizeSettings(raw: Partial<Settings> | null | undefined): Settings {
   return {
     sensitivity:
       typeof raw?.sensitivity === 'number' && Number.isFinite(raw.sensitivity)
-        ? clamp(raw.sensitivity, 0.1, 5.0)
+        ? clamp(raw.sensitivity, SENSITIVITY_MIN, SENSITIVITY_MAX)
         : base.sensitivity,
     fov:
       typeof raw?.fov === 'number' && Number.isFinite(raw.fov)
-        ? clamp(raw.fov, 60, 120)
+        ? clamp(raw.fov, FOV_MIN, FOV_MAX)
         : base.fov,
     volume:
       typeof raw?.volume === 'number' && Number.isFinite(raw.volume)
@@ -202,11 +210,16 @@ export class InputManager {
     return this.mousePressed.has(button);
   }
 
-  consumeMouseDelta(): { dx: number; dy: number } {
+  consumeMouseDelta(out?: { dx: number; dy: number }): { dx: number; dy: number } {
     const dx = clamp(this.mouseDeltaX, -MAX_MOUSE_DELTA, MAX_MOUSE_DELTA);
     const dy = clamp(this.mouseDeltaY, -MAX_MOUSE_DELTA, MAX_MOUSE_DELTA);
     this.mouseDeltaX = 0;
     this.mouseDeltaY = 0;
+    if (out) {
+      out.dx = dx;
+      out.dy = dy;
+      return out;
+    }
     return { dx, dy };
   }
 
@@ -221,6 +234,10 @@ export class InputManager {
 
   getSettings(): Settings {
     return { ...this.settings };
+  }
+
+  getSettingsReadonly(): Readonly<Settings> {
+    return this.settings;
   }
 
   updateSettings(partial: Partial<Settings>): Settings {
