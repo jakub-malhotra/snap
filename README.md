@@ -2,7 +2,14 @@
 
 A minimalist, **Zen-Brutalist 3D First-Person Shooter** built with **Vite, TypeScript, and Three.js** — with **zero external asset files**.
 
-> **100% AI vibecoded with Antigravity** as a tech showcase: every brutalist concrete texture, shader, weapon viewmodel, particle pool, Web Audio sound effect, dual game mode, and the 60 Hz slow-motion highlight replay system was procedurally generated in code.
+> **Zero-Code AI Experiment:** I didn't write a single line of code in this repo (not even this readme). This project is a benchmark to test how far autonomous multi-agent orchestration (**Antigravity** in Planning + `/swarm` mode) can go on a complex 3D WebGL + Web Audio app from a single spec.
+
+## How It Was Built
+
+1. **Spec & Prompting:** Defined the core game feel, aesthetic ("Zen Brutalism"), and technical constraints (no external assets, dual-pass viewmodel rendering, 60 Hz slow-mo replay) through a short back-and-forth spec.
+2. **Contract-First Planning:** Used Antigravity's **Orchestrator** in Planning mode to design the architecture and lock down a shared TypeScript interface (`src/engine/types.ts`) first.
+3. **Parallel Swarm Execution:** Dispatched 5 parallel `/swarm` workers across isolated modules (`core-engine`, `audio-replay`, `weapons-ai`, `modes`, `ui`), followed by an integration pass (`Engine.ts` and `main.ts`).
+4. **Automated Verification:** Verified with strict TypeScript checks, 27 Vitest unit tests (physics raycasts, 20-seed Killhouse connectivity, replay ring-buffer wrap-around), and a Playwright headless WebGL verification script.
 
 ## Game Modes
 
@@ -30,12 +37,3 @@ Both modes feature lethal telegraphing enemy AI, accurate head vs. torso vs. low
 
 ```bash
 npm install && npm run dev
-```
-
-Other useful scripts:
-
-```bash
-npm run typecheck   # TypeScript strict check
-npm test            # Run Vitest unit tests
-npm run build       # Production build to dist/
-```
