@@ -89,7 +89,7 @@ function rngRange(rng: () => number, min: number, max: number): number {
 function yawToward(from: Vec3Like, to: Vec3Like): number {
   const dx = to.x - from.x;
   const dz = to.z - from.z;
-  return Math.atan2(-dx, -dz);
+  return Math.atan2(dx, dz);
 }
 
 function materialForTag(
@@ -582,6 +582,52 @@ function isOBBInsideRoomClear(
     return false;
   }
   return isOBBClearOfDoors(x, z, halfW, halfD, yaw, room, doorClearR);
+}
+
+function isOBBClearOfRoomCover(
+  x: number,
+  z: number,
+  halfW: number,
+  halfD: number,
+  yaw: number,
+  room: RoomSpec,
+  b: LevelBuilder,
+  minGap = 1.35,
+): boolean {
+  const { ex, ez } = obbWorldExtents(halfW, halfD, yaw);
+
+  for (let i = 0; i < b.boxes.length; i++) {
+    const box = b.boxes[i];
+    if (box.maxY <= 0.25 || box.minY >= 2.5) continue;
+    // Skip room exterior/shared perimeter walls
+    if (
+      box.maxX <= room.minX + 0.05 ||
+      box.minX >= room.maxX - 0.05 ||
+      box.maxZ <= room.minZ + 0.05 ||
+      box.minZ >= room.maxZ - 0.05
+    ) {
+      continue;
+    }
+    if (
+      x + ex + minGap > box.minX &&
+      x - ex - minGap < box.maxX &&
+      z + ez + minGap > box.minZ &&
+      z - ez - minGap < box.maxZ
+    ) {
+      return false;
+    }
+  }
+
+  for (let i = 0; i < b.obbs.length; i++) {
+    const obb = b.obbs[i];
+    if (obb.maxY <= 0.25 || obb.minY >= 2.5) continue;
+    const { ex: ox, ez: oz } = obbWorldExtents(obb.halfW, obb.halfD, obb.yaw);
+    if (Math.abs(x - obb.x) < ex + ox + minGap && Math.abs(z - obb.z) < ez + oz + minGap) {
+      return false;
+    }
+  }
+
+  return true;
 }
 
 function isPointClearOfSolids(
@@ -1533,57 +1579,82 @@ function populateCombatRoom(
       break;
     }
     case 'elevated_dais': {
-      // Raised tactical platform (0.30m step OR 0.60m platform with smooth ramp!)
+      // Raised tactical platform (0.30m step OR 0.60m platform with guaranteed smooth ramp!)
       const useRamp = rng() < 0.65 && Math.min(w, d) >= 8.2;
+      let placedHighDais = false;
+      const goingPosX = room.headingIn === '+x';
+      const dirX = goingPosX ? 1 : -1;
+
       if (useRamp) {
         const platH = 0.6;
         const pw = 3.2;
         const pd = 3.2;
-        const pCx = cx + sideFlip * Math.max(0, (w - 6.8) * 0.22);
-        const pCz = cz;
+        const rampRun = 1.8;
+        const pCx = alongZ
+          ? cx + sideFlip * Math.max(0, (w - 6.8) * 0.22)
+          : cx + dirX * Math.min(0.45, Math.max(0, (w - 7.6) * 0.2));
+        const pCz = alongZ ? cz : cz + sideFlip * Math.max(0, (d - 6.8) * 0.18);
+
+        let rampCand: ColliderRamp | null = null;
+        if (alongZ && pCz + pd * 0.5 + rampRun < room.maxZ - 0.65) {
+          rampCand = {
+            minX: pCx - 1.1,
+            maxX: pCx + 1.1,
+            minZ: pCz + pd * 0.5,
+            maxZ: pCz + pd * 0.5 + rampRun,
+            lowY: 0,
+            highY: platH,
+            direction: '-z',
+          };
+        } else if (room.headingIn === '+x' && pCx - pw * 0.5 - rampRun > room.minX + 0.65) {
+          rampCand = {
+            minX: pCx - pw * 0.5 - rampRun,
+            maxX: pCx - pw * 0.5,
+            minZ: pCz - 1.1,
+            maxZ: pCz + 1.1,
+            lowY: 0,
+            highY: platH,
+            direction: '+x',
+          };
+        } else if (room.headingIn === '-x' && pCx + pw * 0.5 + rampRun < room.maxX - 0.65) {
+          rampCand = {
+            minX: pCx + pw * 0.5,
+            maxX: pCx + pw * 0.5 + rampRun,
+            minZ: pCz - 1.1,
+            maxZ: pCz + 1.1,
+            lowY: 0,
+            highY: platH,
+            direction: '-x',
+          };
+        }
+
         if (
-          isRectInsideRoomClear(pCx - pw * 0.5, pCz - pd * 0.5, pCx + pw * 0.5, pCz + pd * 0.5, room, 0.8)
+          rampCand !== null &&
+          isRectInsideRoomClear(pCx - pw * 0.5, pCz - pd * 0.5, pCx + pw * 0.5, pCz + pd * 0.5, room, 0.8) &&
+          isBoxClearOfDoors(rampCand.minX, rampCand.minZ, rampCand.maxX, rampCand.maxZ, room, 1.0)
         ) {
           b.addBox(pCx - pw * 0.5, 0, pCz - pd * 0.5, pCx + pw * 0.5, platH, pCz + pd * 0.5, 'concrete');
-          b.addVisualBox(pCx - pw * 0.5, platH - 0.01, pCz - pd * 0.5, pCx + pw * 0.5, platH + 0.02, pCz - pd * 0.5 + 0.14, palette.ochre, false);
-          // Attach smooth ramp flush on the side facing entry or open center
-          const rampRun = 1.9;
-          if (alongZ && pCz + pd * 0.5 + rampRun < room.maxZ - 0.9) {
-            b.addRamp({
-              minX: pCx - 1.1,
-              maxX: pCx + 1.1,
-              minZ: pCz + pd * 0.5,
-              maxZ: pCz + pd * 0.5 + rampRun,
-              lowY: 0,
-              highY: platH,
-              direction: '-z',
-            });
-          } else if (room.headingIn === '+x' && pCx - pw * 0.5 - rampRun > room.minX + 0.9) {
-            b.addRamp({
-              minX: pCx - pw * 0.5 - rampRun,
-              maxX: pCx - pw * 0.5,
-              minZ: pCz - 1.1,
-              maxZ: pCz + 1.1,
-              lowY: 0,
-              highY: platH,
-              direction: '+x',
-            });
-          } else if (room.headingIn === '-x' && pCx + pw * 0.5 + rampRun < room.maxX - 0.9) {
-            b.addRamp({
-              minX: pCx + pw * 0.5,
-              maxX: pCx + pw * 0.5 + rampRun,
-              minZ: pCz - 1.1,
-              maxZ: pCz + 1.1,
-              lowY: 0,
-              highY: platH,
-              direction: '-x',
-            });
+          if (alongZ) {
+            b.addVisualBox(pCx - pw * 0.5, platH - 0.01, pCz - pd * 0.5, pCx + pw * 0.5, platH + 0.02, pCz - pd * 0.5 + 0.14, palette.ochre, false);
+          } else if (goingPosX) {
+            b.addVisualBox(pCx + pw * 0.5 - 0.14, platH - 0.01, pCz - pd * 0.5, pCx + pw * 0.5, platH + 0.02, pCz + pd * 0.5, palette.ochre, false);
+          } else {
+            b.addVisualBox(pCx - pw * 0.5, platH - 0.01, pCz - pd * 0.5, pCx - pw * 0.5 + 0.14, platH + 0.02, pCz + pd * 0.5, palette.ochre, false);
           }
-          // Low parapet on far edge of platform + flat perch position for sentinel
-          addPeekSlab(b, palette, pCx, pCz - (alongZ ? 1.1 : 0), alongZ ? 1.8 : 0.42, alongZ ? 0.42 : 1.8, 1.0, platH);
-          daisTopPos = { x: pCx, y: platH, z: pCz + (alongZ ? 0.55 : 0) };
+          b.addRamp(rampCand);
+          // Low parapet on far edge of platform + flat perch position behind it for sentinel
+          if (alongZ) {
+            addPeekSlab(b, palette, pCx, pCz - 1.1, 1.8, 0.42, 1.0, platH);
+            daisTopPos = { x: pCx, y: platH, z: pCz + 0.55 };
+          } else {
+            addPeekSlab(b, palette, pCx + dirX * 1.1, pCz, 0.42, 1.8, 1.0, platH);
+            daisTopPos = { x: pCx - dirX * 0.55, y: platH, z: pCz };
+          }
+          placedHighDais = true;
         }
-      } else {
+      }
+
+      if (!placedHighDais) {
         // Stepped 0.30m brutalist slab (<= STEP_HEIGHT) so player can sprint right across it
         const stepH = Math.min(0.3, STEP_HEIGHT - 0.01);
         const sw = Math.min(4.6, w * 0.45);
@@ -1592,7 +1663,15 @@ function populateCombatRoom(
         b.addVisualBox(cx - sw * 0.5, stepH - 0.02, cz - sd * 0.5, cx + sw * 0.5, stepH + 0.015, cz + sd * 0.5, palette.slate, false);
         addPeekSlab(b, palette, cx - sideFlip * 1.1, cz - sd * 0.25, 1.8, 0.45, 1.1, stepH);
       }
-      safeAddPillar(cx - sideFlip * (w * 0.31), cz + (alongZ ? -d * 0.22 : 0), 0.78, 0.78, 2.8);
+
+      const pillarX = alongZ ? cx - sideFlip * (w * 0.31) : cx - dirX * (w * 0.22);
+      const pillarZ = alongZ ? cz - d * 0.22 : cz - sideFlip * (d * 0.31);
+      if (
+        !overlapsRamp(pillarX, pillarZ, 1.1, b.ramps) &&
+        isPointClearOfSolids(pillarX, pillarZ, b.boxes, 0.95, 0, b.obbs)
+      ) {
+        safeAddPillar(pillarX, pillarZ, 0.78, 0.78, 2.8);
+      }
       break;
     }
   }
@@ -1620,7 +1699,11 @@ function populateCombatRoom(
       pocketPos = clampInRoom(goingPosX ? room.maxX - 2.35 : room.minX + 2.35, room.maxZ - 1.65, 1.1);
     }
 
-    if (pocketPos && !overlapsRamp(cornerX, cornerZ, 1.4, b.ramps)) {
+    if (
+      pocketPos &&
+      !overlapsRamp(cornerX, cornerZ, 1.4, b.ramps) &&
+      isOBBClearOfRoomCover(cornerX, cornerZ, 0.95, 0.22, cornerYaw, room, b, 1.35)
+    ) {
       safeAddWallSeatedAngledWall(cornerX, cornerZ, 1.9, 0.44, cornerYaw, cheekH, 2.05);
       if (!customRawB) {
         customRawB = pocketPos;
@@ -1633,15 +1716,13 @@ function populateCombatRoom(
     const accentYaw = (rng() < 0.5 ? -1 : 1) * rngRange(rng, 16, 28) * DEG;
     const ax = cx + (alongZ ? -sideFlip * (w * 0.22) : rngRange(rng, -w * 0.14, w * 0.14));
     const az = cz + (alongZ ? rngRange(rng, -d * 0.14, d * 0.14) : sideFlip * (d * 0.22));
-    if (!overlapsRamp(ax, az, 1.0, b.ramps)) {
-      safeAddAngledSlab(
-        ax,
-        az,
-        alongZ ? 1.4 : 0.45,
-        alongZ ? 0.45 : 1.4,
-        accentYaw,
-        1.15,
-      );
+    const aw = alongZ ? 1.4 : 0.45;
+    const ad = alongZ ? 0.45 : 1.4;
+    if (
+      !overlapsRamp(ax, az, 1.0, b.ramps) &&
+      isOBBClearOfRoomCover(ax, az, aw * 0.5, ad * 0.5, accentYaw, room, b, 1.35)
+    ) {
+      safeAddAngledSlab(ax, az, aw, ad, accentYaw, 1.15);
     }
   }
 

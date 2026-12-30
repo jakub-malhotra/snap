@@ -16,8 +16,6 @@ import {
   DEFAULT_RECORDS,
   DIFFICULTY_CONFIGS,
   DIFFICULTY_TIERS,
-  FOV_MAX,
-  FOV_MIN,
   RECORDS_STORAGE_KEY,
   type AppScreen,
   type DifficultyTier,
@@ -88,20 +86,32 @@ function computeSniperScopeAlpha(adsProgress: number): number {
   return (adsProgress - 0.78) / 0.1;
 }
 
-function loadRecords(): PersonalBests {
+function cloneDefaultRecords(): PersonalBests {
+  return {
+    ...DEFAULT_RECORDS,
+    killhouseByDifficulty: {},
+    gauntletByDifficulty: {},
+  };
+}
+
+export function parseStoredRecords(raw: string | null): PersonalBests {
+  if (!raw) {
+    return cloneDefaultRecords();
+  }
   try {
-    if (typeof localStorage === 'undefined') {
-      return { ...DEFAULT_RECORDS };
+    const parsed = JSON.parse(raw) as Partial<PersonalBests> | null;
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      return cloneDefaultRecords();
     }
-    const raw = localStorage.getItem(RECORDS_STORAGE_KEY);
-    if (!raw) {
-      return { ...DEFAULT_RECORDS };
-    }
-    const parsed = JSON.parse(raw) as Partial<PersonalBests>;
+
     const killhouseByDifficulty: Partial<Record<DifficultyTier, KillhouseRecord>> = {};
     const gauntletByDifficulty: Partial<Record<DifficultyTier, GauntletRecord>> = {};
 
-    if (parsed.killhouseByDifficulty && typeof parsed.killhouseByDifficulty === 'object') {
+    if (
+      parsed.killhouseByDifficulty &&
+      typeof parsed.killhouseByDifficulty === 'object' &&
+      !Array.isArray(parsed.killhouseByDifficulty)
+    ) {
       for (const tier of DIFFICULTY_TIERS) {
         const rec = parsed.killhouseByDifficulty[tier];
         if (rec && typeof rec.sec === 'number' && Number.isFinite(rec.sec) && rec.sec > 0) {
@@ -112,7 +122,11 @@ function loadRecords(): PersonalBests {
         }
       }
     }
-    if (parsed.gauntletByDifficulty && typeof parsed.gauntletByDifficulty === 'object') {
+    if (
+      parsed.gauntletByDifficulty &&
+      typeof parsed.gauntletByDifficulty === 'object' &&
+      !Array.isArray(parsed.gauntletByDifficulty)
+    ) {
       for (const tier of DIFFICULTY_TIERS) {
         const rec = parsed.gauntletByDifficulty[tier];
         if (rec && typeof rec.wave === 'number' && Number.isFinite(rec.wave) && rec.wave >= 0) {
@@ -128,35 +142,63 @@ function loadRecords(): PersonalBests {
       }
     }
 
+    const killhouseBestSec =
+      typeof parsed.killhouseBestSec === 'number' &&
+      Number.isFinite(parsed.killhouseBestSec) &&
+      parsed.killhouseBestSec > 0
+        ? parsed.killhouseBestSec
+        : null;
+    const killhouseBestSeed =
+      typeof parsed.killhouseBestSeed === 'number' &&
+      Number.isFinite(parsed.killhouseBestSeed)
+        ? Math.floor(parsed.killhouseBestSeed)
+        : null;
+    const gauntletBestWave =
+      typeof parsed.gauntletBestWave === 'number' &&
+      Number.isFinite(parsed.gauntletBestWave) &&
+      parsed.gauntletBestWave >= 0
+        ? Math.floor(parsed.gauntletBestWave)
+        : 0;
+    const gauntletBestKills =
+      typeof parsed.gauntletBestKills === 'number' &&
+      Number.isFinite(parsed.gauntletBestKills) &&
+      parsed.gauntletBestKills >= 0
+        ? Math.floor(parsed.gauntletBestKills)
+        : 0;
+
+    // Backfill legacy pre-tier personal bests into 'standard' so returning players never overwrite them
+    if (!killhouseByDifficulty.standard && killhouseBestSec !== null) {
+      killhouseByDifficulty.standard = { sec: killhouseBestSec, seed: killhouseBestSeed };
+    }
+    if (!gauntletByDifficulty.standard && (gauntletBestWave > 0 || gauntletBestKills > 0)) {
+      gauntletByDifficulty.standard = {
+        wave: gauntletBestWave,
+        kills: gauntletBestKills,
+        seed: null,
+      };
+    }
+
     return {
-      killhouseBestSec:
-        typeof parsed.killhouseBestSec === 'number' &&
-        Number.isFinite(parsed.killhouseBestSec) &&
-        parsed.killhouseBestSec > 0
-          ? parsed.killhouseBestSec
-          : null,
-      killhouseBestSeed:
-        typeof parsed.killhouseBestSeed === 'number' &&
-        Number.isFinite(parsed.killhouseBestSeed)
-          ? Math.floor(parsed.killhouseBestSeed)
-          : null,
-      gauntletBestWave:
-        typeof parsed.gauntletBestWave === 'number' &&
-        Number.isFinite(parsed.gauntletBestWave) &&
-        parsed.gauntletBestWave >= 0
-          ? Math.floor(parsed.gauntletBestWave)
-          : 0,
-      gauntletBestKills:
-        typeof parsed.gauntletBestKills === 'number' &&
-        Number.isFinite(parsed.gauntletBestKills) &&
-        parsed.gauntletBestKills >= 0
-          ? Math.floor(parsed.gauntletBestKills)
-          : 0,
+      killhouseBestSec,
+      killhouseBestSeed,
+      gauntletBestWave,
+      gauntletBestKills,
       killhouseByDifficulty,
       gauntletByDifficulty,
     };
   } catch {
-    return { ...DEFAULT_RECORDS };
+    return cloneDefaultRecords();
+  }
+}
+
+function loadRecords(): PersonalBests {
+  try {
+    if (typeof localStorage === 'undefined') {
+      return cloneDefaultRecords();
+    }
+    return parseStoredRecords(localStorage.getItem(RECORDS_STORAGE_KEY));
+  } catch {
+    return cloneDefaultRecords();
   }
 }
 
@@ -245,6 +287,8 @@ export class Engine {
   private shotsFired = 0;
   private shotsHit = 0;
   private lastRunStats: RunStats | null = null;
+  private runMinDifficultyIdx = DIFFICULTY_TIERS.indexOf('standard');
+  private lastRecordedReplayTime = -1;
 
   // Feedback / HUD state
   private hitmarkerAlpha = 0;
@@ -278,6 +322,25 @@ export class Engine {
     point: { x: 0, y: 0, z: 0 },
     normal: { x: 0, y: 1, z: 0 },
     distance: 0,
+  };
+  private readonly scratchReplayFrame: ReplayFrame = {
+    time: 0,
+    px: 0,
+    py: 0,
+    pz: 0,
+    yaw: 0,
+    pitch: 0,
+    roll: 0,
+    leanOffset: 0,
+    fov: 90,
+    weaponId: 'carbine',
+    adsProgress: 0,
+    scopeAlpha: 0,
+    recoilZ: 0,
+    recoilPitch: 0,
+    boltProgress: 0,
+    muzzleFlash: 0,
+    enemies: [],
   };
   private readonly scratchHud: HudState = {
     mode: 'gauntlet',
@@ -436,10 +499,16 @@ export class Engine {
           this.ui.updateSettings(next);
           if (partial.difficulty !== undefined) {
             this.ui.updateRecords(this.records);
+            if (this.screen === 'playing' || this.screen === 'paused') {
+              const nextIdx = DIFFICULTY_TIERS.indexOf(next.difficulty);
+              if (nextIdx >= 0) {
+                this.runMinDifficultyIdx = Math.min(this.runMinDifficultyIdx, nextIdx);
+              }
+            }
           }
-          if (this.screen === 'playing') {
-            this.worldCamera.fov = clamp(next.fov, FOV_MIN, FOV_MAX);
-            this.worldCamera.updateProjectionMatrix();
+          if (this.screen === 'playing' || this.screen === 'paused') {
+            this.syncLiveCameras();
+            this.pushHudState();
           }
         },
       },
@@ -527,6 +596,8 @@ export class Engine {
     this.enemyManager.clear();
 
     const diff = DIFFICULTY_CONFIGS[this.input.getSettingsReadonly().difficulty];
+    this.runMinDifficultyIdx = Math.max(0, DIFFICULTY_TIERS.indexOf(diff.id));
+    this.lastRecordedReplayTime = -1;
     const weaponId: WeaponId = mode === 'killhouse' ? 'carbine' : 'sniper';
     this.weaponSystem.reset(weaponId);
     this.weaponModels.setWeapon(weaponId);
@@ -593,9 +664,9 @@ export class Engine {
     this.input.clearPressed();
     this.input.requestPointerLock();
 
-    // Seed an initial replay frame immediately so replay buffer starts clean
-    this.recordCurrentReplayFrame();
+    // Sync live camera first so frame 0 records actual gameplay FOV instead of the menu camera's 56° FOV
     this.syncLiveCameras();
+    this.recordCurrentReplayFrame();
     this.pushHudState();
   }
 
@@ -635,6 +706,13 @@ export class Engine {
   }
 
   private startReplay(returnScreen: AppScreen): boolean {
+    if (
+      returnScreen === 'playing' &&
+      this.replay.getFrameCount() > 0 &&
+      this.runTimeSec > this.lastRecordedReplayTime
+    ) {
+      this.recordCurrentReplayFrame();
+    }
     if (!this.replay.hasHighlight()) {
       return false;
     }
@@ -690,7 +768,9 @@ export class Engine {
   }
 
   private finishRun(victory: boolean): void {
-    const diff = DIFFICULTY_CONFIGS[this.input.getSettingsReadonly().difficulty];
+    const effectiveTier =
+      DIFFICULTY_TIERS[this.runMinDifficultyIdx] ?? this.input.getSettingsReadonly().difficulty;
+    const diff = DIFFICULTY_CONFIGS[effectiveTier];
     let isNewBest = false;
 
     if (this.mode === 'killhouse' && victory) {
@@ -766,6 +846,11 @@ export class Engine {
 
     this.input.exitPointerLock();
     this.input.clearPressed();
+
+    // Flush terminal frame so final-tick kills/shatters/hitmarkers are always inside the replay window
+    if (this.replay.getFrameCount() > 0 && this.runTimeSec > this.lastRecordedReplayTime) {
+      this.recordCurrentReplayFrame();
+    }
 
     // Auto-launch 0.25x highlight replay when available
     if (!this.startReplay('summary')) {
@@ -1122,25 +1207,33 @@ export class Engine {
     const eye = this.player.getEyePosition(this.scratchEye);
     const euler = this.player.getViewEuler(this.scratchEuler);
     const w = this.weaponSystem.getSnapshot();
-    const frame: ReplayFrame = {
-      time: this.runTimeSec,
-      px: eye.x,
-      py: eye.y,
-      pz: eye.z,
-      yaw: euler.yaw,
-      pitch: euler.pitch,
-      roll: euler.roll,
-      leanOffset: this.player.getLeanOffset(),
-      fov: this.worldCamera.fov,
-      weaponId: w.weaponId,
-      adsProgress: w.adsProgress,
-      scopeAlpha: w.scopeAlpha,
-      recoilZ: w.recoilZ,
-      recoilPitch: w.recoilPitch,
-      boltProgress: w.boltProgress,
-      muzzleFlash: w.muzzleFlash,
-      enemies: this.enemyManager.getSnapshots(),
-    };
+    const baseFov = this.input.getSettingsReadonly().fov;
+    const liveFov = clamp(
+      this.weaponSystem.getTargetFov(baseFov) + this.player.getFovOffset() * (1 - w.adsProgress),
+      20,
+      125,
+    );
+
+    const frame = this.scratchReplayFrame;
+    frame.time = this.runTimeSec;
+    frame.px = eye.x;
+    frame.py = eye.y;
+    frame.pz = eye.z;
+    frame.yaw = euler.yaw;
+    frame.pitch = euler.pitch;
+    frame.roll = euler.roll;
+    frame.leanOffset = this.player.getLeanOffset();
+    frame.fov = liveFov;
+    frame.weaponId = w.weaponId;
+    frame.adsProgress = w.adsProgress;
+    frame.scopeAlpha = w.scopeAlpha;
+    frame.recoilZ = w.recoilZ;
+    frame.recoilPitch = w.recoilPitch;
+    frame.boltProgress = w.boltProgress;
+    frame.muzzleFlash = w.muzzleFlash;
+    this.enemyManager.getSnapshots(frame.enemies);
+
+    this.lastRecordedReplayTime = this.runTimeSec;
     this.replay.recordFrame(frame);
   }
 

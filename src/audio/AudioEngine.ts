@@ -134,9 +134,11 @@ export class AudioEngine implements IAudioEngine {
       lowPass.frequency.cancelScheduledValues(now);
       lowPass.frequency.setValueAtTime(startFreq, now);
       lowPass.frequency.exponentialRampToValueAtTime(targetFreq, now + 0.16);
+      lowPass.Q.cancelScheduledValues(now);
       lowPass.Q.setTargetAtTime(targetQ, now, 0.06);
 
       if (this.reverbReturn) {
+        this.reverbReturn.gain.cancelScheduledValues(now);
         this.reverbReturn.gain.setTargetAtTime(active ? 0.36 : 0.24, now, 0.08);
       }
     } catch {
@@ -192,6 +194,7 @@ export class AudioEngine implements IAudioEngine {
 
       tickOsc.connect(tickGain);
       tickGain.connect(this.masterGain);
+      this.disconnectOnEnd(tickOsc, tickOsc, tickGain);
       tickOsc.start(now);
       tickOsc.stop(now + 0.055);
 
@@ -217,12 +220,14 @@ export class AudioEngine implements IAudioEngine {
 
         osc.connect(gain);
         gain.connect(this.masterGain);
+        let send: GainNode | null = null;
         if (this.reverbSend) {
-          const send = ctx.createGain();
+          send = ctx.createGain();
           send.gain.setValueAtTime(0.38, now);
           gain.connect(send);
           send.connect(this.reverbSend);
         }
+        this.disconnectOnEnd(osc, osc, gain, send);
         osc.start(now);
         osc.stop(now + pingDecays[i] + 0.02);
       }
@@ -244,6 +249,7 @@ export class AudioEngine implements IAudioEngine {
 
       subOsc.connect(subGain);
       subGain.connect(this.masterGain);
+      this.disconnectOnEnd(subOsc, subOsc, subGain);
       subOsc.start(now);
       subOsc.stop(now + 0.15);
 
@@ -277,6 +283,7 @@ export class AudioEngine implements IAudioEngine {
 
       thumpOsc.connect(thumpGain);
       thumpGain.connect(this.masterGain);
+      this.disconnectOnEnd(thumpOsc, thumpOsc, thumpGain);
       thumpOsc.start(now);
       thumpOsc.stop(now + 0.085);
 
@@ -327,12 +334,14 @@ export class AudioEngine implements IAudioEngine {
       bodyOsc.connect(bodyFilter);
       bodyFilter.connect(bodyGain);
       bodyGain.connect(this.masterGain);
+      let send: GainNode | null = null;
       if (this.reverbSend) {
-        const send = ctx.createGain();
+        send = ctx.createGain();
         send.gain.setValueAtTime(0.45, now);
         bodyGain.connect(send);
         send.connect(this.reverbSend);
       }
+      this.disconnectOnEnd(bodyOsc, bodyOsc, bodyFilter, bodyGain, send);
       bodyOsc.start(now);
       bodyOsc.stop(now + 0.21);
 
@@ -349,6 +358,7 @@ export class AudioEngine implements IAudioEngine {
 
       subOsc.connect(subGain);
       subGain.connect(this.masterGain);
+      this.disconnectOnEnd(subOsc, subOsc, subGain);
       subOsc.start(now);
       subOsc.stop(now + 0.36);
 
@@ -394,6 +404,7 @@ export class AudioEngine implements IAudioEngine {
           seatGain.gain.exponentialRampToValueAtTime(0.0001, now + 0.05);
           seatOsc.connect(seatGain);
           seatGain.connect(this.masterGain);
+          this.disconnectOnEnd(seatOsc, seatOsc, seatGain);
           seatOsc.start(now);
           seatOsc.stop(now + 0.06);
           break;
@@ -417,12 +428,21 @@ export class AudioEngine implements IAudioEngine {
       bus.connect(panner);
       panner.connect(this.masterGain);
 
+      let send: GainNode | null = null;
+      if (this.reverbSend) {
+        send = ctx.createGain();
+        send.gain.setValueAtTime(0.28, now);
+        bus.connect(send);
+        send.connect(this.reverbSend);
+      }
+
       // Subtle rising crystalline lock-on tone (dual fifth harmonics)
       const freqs: Array<[number, number, number]> = [
         [860, 1520, 0.09],
         [1290, 2280, 0.055],
       ];
-      for (const [f0, f1, peak] of freqs) {
+      for (let i = 0; i < freqs.length; i++) {
+        const [f0, f1, peak] = freqs[i];
         const osc = ctx.createOscillator();
         const gain = ctx.createGain();
         osc.type = 'sine';
@@ -435,15 +455,13 @@ export class AudioEngine implements IAudioEngine {
 
         osc.connect(gain);
         gain.connect(bus);
+        if (i === freqs.length - 1) {
+          this.disconnectOnEnd(osc, osc, gain, bus, panner, send);
+        } else {
+          this.disconnectOnEnd(osc, osc, gain);
+        }
         osc.start(now);
         osc.stop(now + 0.33);
-      }
-
-      if (this.reverbSend) {
-        const send = ctx.createGain();
-        send.gain.setValueAtTime(0.28, now);
-        bus.connect(send);
-        send.connect(this.reverbSend);
       }
     } catch {
       // Ignore synthesis errors.
@@ -480,9 +498,18 @@ export class AudioEngine implements IAudioEngine {
       nGain.gain.linearRampToValueAtTime(0.36, now + 0.002);
       nGain.gain.exponentialRampToValueAtTime(0.0001, now + 0.11);
 
+      let send: GainNode | null = null;
+      if (this.reverbSend) {
+        send = ctx.createGain();
+        send.gain.setValueAtTime(0.32, now);
+        bus.connect(send);
+        send.connect(this.reverbSend);
+      }
+
       src.connect(bp);
       bp.connect(nGain);
       nGain.connect(bus);
+      this.disconnectOnEnd(src, src, bp, nGain, bus, panner, send);
       src.start(now);
       src.stop(now + 0.12);
 
@@ -504,15 +531,9 @@ export class AudioEngine implements IAudioEngine {
       osc.connect(lp);
       lp.connect(oGain);
       oGain.connect(bus);
+      this.disconnectOnEnd(osc, osc, lp, oGain);
       osc.start(now);
       osc.stop(now + 0.095);
-
-      if (this.reverbSend) {
-        const send = ctx.createGain();
-        send.gain.setValueAtTime(0.32, now);
-        bus.connect(send);
-        send.connect(this.reverbSend);
-      }
     } catch {
       // Ignore synthesis errors.
     }
@@ -546,6 +567,7 @@ export class AudioEngine implements IAudioEngine {
 
       osc.connect(gain);
       gain.connect(this.masterGain);
+      this.disconnectOnEnd(osc, osc, gain);
       osc.start(now);
       osc.stop(now + 0.065);
     } catch {
@@ -574,6 +596,7 @@ export class AudioEngine implements IAudioEngine {
       gain.gain.exponentialRampToValueAtTime(0.0001, now + 0.13);
       osc.connect(gain);
       gain.connect(this.masterGain);
+      this.disconnectOnEnd(osc, osc, gain);
       osc.start(now);
       osc.stop(now + 0.14);
     } catch {
@@ -600,6 +623,7 @@ export class AudioEngine implements IAudioEngine {
       gain.gain.exponentialRampToValueAtTime(0.0001, now + 0.095);
       osc.connect(gain);
       gain.connect(this.masterGain);
+      this.disconnectOnEnd(osc, osc, gain);
       osc.start(now);
       osc.stop(now + 0.1);
     } catch {
@@ -632,6 +656,7 @@ export class AudioEngine implements IAudioEngine {
 
       osc.connect(gain);
       gain.connect(this.masterGain);
+      this.disconnectOnEnd(osc, osc, gain);
       osc.start(now);
       osc.stop(now + 0.22);
 
@@ -671,12 +696,14 @@ export class AudioEngine implements IAudioEngine {
 
         osc.connect(gain);
         gain.connect(this.masterGain);
+        let send: GainNode | null = null;
         if (this.reverbSend) {
-          const send = ctx.createGain();
+          send = ctx.createGain();
           send.gain.setValueAtTime(0.32, now);
           gain.connect(send);
           send.connect(this.reverbSend);
         }
+        this.disconnectOnEnd(osc, osc, gain, send);
         osc.start(now);
         osc.stop(now + 0.36);
       }
@@ -704,6 +731,7 @@ export class AudioEngine implements IAudioEngine {
       gain.gain.exponentialRampToValueAtTime(0.0001, now + 0.2);
       osc.connect(gain);
       gain.connect(this.masterGain);
+      this.disconnectOnEnd(osc, osc, gain);
       osc.start(now);
       osc.stop(now + 0.22);
 
@@ -983,6 +1011,23 @@ export class AudioEngine implements IAudioEngine {
     return impulse;
   }
 
+  private disconnectOnEnd(
+    src: AudioScheduledSourceNode,
+    ...nodes: Array<AudioNode | null | undefined>
+  ): void {
+    src.onended = () => {
+      for (let i = 0; i < nodes.length; i++) {
+        const node = nodes[i];
+        if (!node) continue;
+        try {
+          node.disconnect();
+        } catch {
+          // Ignore already-disconnected nodes
+        }
+      }
+    };
+  }
+
   private createPanner(ctx: AudioContext, pan: number): StereoPannerNode {
     const panner = ctx.createStereoPanner();
     panner.pan.setValueAtTime(Math.max(-1, Math.min(1, pan)), ctx.currentTime);
@@ -1019,13 +1064,15 @@ export class AudioEngine implements IAudioEngine {
     filter.connect(gain);
     gain.connect(this.masterGain);
 
+    let send: GainNode | null = null;
     if (reverbAmount > 0 && this.reverbSend) {
-      const send = ctx.createGain();
+      send = ctx.createGain();
       send.gain.setValueAtTime(reverbAmount, startTime);
       gain.connect(send);
       send.connect(this.reverbSend);
     }
 
+    this.disconnectOnEnd(src, src, filter, gain, send);
     const offset = Math.random() * Math.max(0.01, this.noiseBuffer.duration - duration - 0.02);
     src.start(startTime, offset, duration + 0.02);
   }
@@ -1062,13 +1109,15 @@ export class AudioEngine implements IAudioEngine {
     filter.connect(gain);
     gain.connect(this.masterGain);
 
+    let send: GainNode | null = null;
     if (reverbAmount > 0 && this.reverbSend) {
-      const send = ctx.createGain();
+      send = ctx.createGain();
       send.gain.setValueAtTime(reverbAmount, startTime);
       gain.connect(send);
       send.connect(this.reverbSend);
     }
 
+    this.disconnectOnEnd(src, src, filter, gain, send);
     const offset = Math.random() * Math.max(0.01, this.noiseBuffer.duration - duration - 0.02);
     src.start(startTime, offset, duration + 0.02);
   }
@@ -1104,6 +1153,7 @@ export class AudioEngine implements IAudioEngine {
       osc.connect(bp);
       bp.connect(gain);
       gain.connect(this.masterGain);
+      this.disconnectOnEnd(osc, osc, bp, gain);
       osc.start(startTime);
       osc.stop(startTime + duration + 0.01);
     }
@@ -1148,13 +1198,16 @@ export class AudioEngine implements IAudioEngine {
     oGain.connect(sum);
     sum.connect(this.masterGain);
 
+    let send: GainNode | null = null;
     if (reverbAmount > 0 && this.reverbSend) {
-      const send = ctx.createGain();
+      send = ctx.createGain();
       send.gain.setValueAtTime(reverbAmount, startTime);
       sum.connect(send);
       send.connect(this.reverbSend);
     }
 
+    this.disconnectOnEnd(overtone, overtone, oGain);
+    this.disconnectOnEnd(fundamental, fundamental, fGain, sum, send);
     fundamental.start(startTime);
     overtone.start(startTime);
     fundamental.stop(startTime + decaySec + 0.04);

@@ -1,6 +1,6 @@
 import * as THREE from 'three';
 import { describe, expect, it } from 'vitest';
-import { circleIntersectsOBBXZ } from '../engine/Physics';
+import { PLAYER_RADIUS, circleIntersectsOBBXZ, resolvePlayerMovement } from '../engine/Physics';
 import type { ColliderBox, ColliderOBB, MaterialPalette } from '../engine/types';
 import {
   generateKillhouse,
@@ -244,5 +244,86 @@ describe('KillhouseMode - generateKillhouse', () => {
     };
     const escaped = nudgeToClearSpot({ x: 2.0, y: 0, z: -3.0 }, [], 0.52, [obb]);
     expect(circleIntersectsOBBXZ(escaped.x, escaped.z, 0.35, obb)).toBe(false);
+  });
+
+  it('passes walkability, enclosure, ramp traversal, and sentinel facing on regression seeds 848, 1531, 14141, 23259', () => {
+    const palette = createStubPalette();
+    const regressionSeeds = [848, 1531, 14141, 23259];
+
+    for (const seed of regressionSeeds) {
+      const level = generateKillhouse(palette, seed);
+      expect(verifyKillhouseEnclosure(level), `seed ${seed} enclosure`).toBe(true);
+      expect(verifyKillhouseWalkability(level), `seed ${seed} walkability`).toBe(true);
+
+      // Zero rampless 0.60m elevated_dais platforms
+      const highPlatforms = level.boxes.filter((b) => Math.abs(b.maxY - 0.6) < 0.02 && b.minY === 0);
+      if (highPlatforms.length > 0) {
+        expect(level.ramps.length, `seed ${seed} missing ramp for 0.60m dais`).toBeGreaterThan(0);
+      }
+
+      // Every dais ramp must be smoothly traversable up to highY
+      for (const r of level.ramps) {
+        const cx = (r.minX + r.maxX) * 0.5;
+        const cz = (r.minZ + r.maxZ) * 0.5;
+        const pos = { x: cx, y: 0, z: cz };
+        let vx = 0;
+        let vz = 0;
+        if (r.direction === '+x') {
+          pos.x = r.minX - 0.6;
+          vx = 5.2;
+        } else if (r.direction === '-x') {
+          pos.x = r.maxX + 0.6;
+          vx = -5.2;
+        } else if (r.direction === '+z') {
+          pos.z = r.minZ - 0.6;
+          vz = 5.2;
+        } else {
+          pos.z = r.maxZ + 0.6;
+          vz = -5.2;
+        }
+        const vel = { x: vx, y: 0, z: vz };
+        const dt = 1 / 120;
+        let maxY = 0;
+        for (let t = 0; t < 120; t++) {
+          vel.x = vx;
+          vel.z = vz;
+          vel.y -= 21 * dt;
+          pos.x += vel.x * dt;
+          pos.y += vel.y * dt;
+          pos.z += vel.z * dt;
+          resolvePlayerMovement(pos, vel, PLAYER_RADIUS, 1.8, level.boxes, level.ramps, undefined, undefined, level.obbs);
+          if (pos.y > maxY) maxY = pos.y;
+        }
+        expect(maxY, `seed ${seed} ramp ${r.direction} blocked`).toBeGreaterThanOrEqual(r.highY - 0.05);
+      }
+    }
+
+    // Verify sentinels use +Z forward yaw pointing into their room toward entry (not inverted into back wall)
+    const lvl = generateKillhouse(palette, 1337);
+    const rooms = lvl.group.userData.rooms as Array<{
+      minX: number;
+      maxX: number;
+      minZ: number;
+      maxZ: number;
+      headingIn: string;
+    }>;
+    // Check final room sentinels face roughly opposite headingIn (toward the room entry)
+    const finalRoom = rooms[5];
+    const finalSpawns = lvl.enemySpawns.filter(
+      (sp) =>
+        sp.position.x >= finalRoom.minX &&
+        sp.position.x <= finalRoom.maxX &&
+        sp.position.z >= finalRoom.minZ &&
+        sp.position.z <= finalRoom.maxZ,
+    );
+    expect(finalSpawns.length).toBe(3);
+    const expectedDx = finalRoom.headingIn === '+x' ? -1 : finalRoom.headingIn === '-x' ? 1 : 0;
+    const expectedDz = finalRoom.headingIn === '-z' ? 1 : 0;
+    for (const sp of finalSpawns) {
+      const fx = Math.sin(sp.yaw);
+      const fz = Math.cos(sp.yaw);
+      const dot = fx * expectedDx + fz * expectedDz;
+      expect(dot).toBeGreaterThan(0.2);
+    }
   });
 });

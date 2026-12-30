@@ -1279,11 +1279,46 @@ export class EnemyManager {
     return this.enemies.length;
   }
 
-  public getSnapshots(): EnemySnapshot[] {
-    const out: EnemySnapshot[] = new Array(this.enemies.length);
-    for (let i = 0; i < this.enemies.length; i++) {
+  public getSnapshots(out?: EnemySnapshot[]): EnemySnapshot[] {
+    const n = this.enemies.length;
+    if (out) {
+      for (let i = 0; i < n; i++) {
+        const e = this.enemies[i];
+        if (i < out.length) {
+          const slot = out[i];
+          slot.id = e.id;
+          slot.x = e.x;
+          slot.y = e.y;
+          slot.z = e.z;
+          slot.yaw = e.yaw;
+          slot.alive = e.alive;
+          slot.telegraphAlpha = e.telegraphAlpha;
+          slot.legPhase = e.legPhase;
+          slot.archetype = e.archetype;
+        } else {
+          out.push({
+            id: e.id,
+            x: e.x,
+            y: e.y,
+            z: e.z,
+            yaw: e.yaw,
+            alive: e.alive,
+            telegraphAlpha: e.telegraphAlpha,
+            legPhase: e.legPhase,
+            archetype: e.archetype,
+          });
+        }
+      }
+      if (out.length > n) {
+        out.length = n;
+      }
+      return out;
+    }
+
+    const fresh: EnemySnapshot[] = new Array(n);
+    for (let i = 0; i < n; i++) {
       const e = this.enemies[i];
-      out[i] = {
+      fresh[i] = {
         id: e.id,
         x: e.x,
         y: e.y,
@@ -1295,7 +1330,7 @@ export class EnemyManager {
         archetype: e.archetype,
       };
     }
-    return out;
+    return fresh;
   }
 
   public applyReplaySnapshots(

@@ -236,4 +236,44 @@ describe('ReplaySystem', () => {
     expect(step!.frame.scopeAlpha).toBeCloseTo(0.5, 4);
     expect(step!.frame.fov).toBeCloseTo(59, 4);
   });
+
+  it('includes terminal-tick kill and events when a terminal frame is flushed at runTimeSec', () => {
+    const replay = new ReplaySystem(120);
+    for (let i = 0; i < 30; i++) {
+      replay.recordFrame(makeFrame(i * 0.05));
+    }
+
+    const terminalTime = 30 * 0.05 + 0.008;
+    replay.markKill(terminalTime);
+    replay.recordEvent({
+      type: 'shot',
+      time: terminalTime,
+      start: { x: 0, y: 1.6, z: 0 },
+      end: { x: 0, y: 1.6, z: -12 },
+      isEnemy: false,
+    });
+    replay.recordEvent({ type: 'hitmarker', time: terminalTime, isHeadshot: true });
+    replay.recordEvent({
+      type: 'shatter',
+      time: terminalTime,
+      position: { x: 0, y: 1.6, z: -12 },
+      impulse: { x: 0, y: 2, z: -6 },
+      isHeadshot: true,
+      count: 22,
+    });
+    // Flush terminal frame matching finishRun()/startReplay()
+    replay.recordFrame(makeFrame(terminalTime));
+
+    expect(replay.prepareHighlight(1.0)).toBe(true);
+    const bounds = replay.getWindowBounds()!;
+    expect(bounds.end).toBeCloseTo(terminalTime, 6);
+
+    const received: ReplayEvent[] = [];
+    for (let i = 0; i < 30; i++) {
+      const res = replay.updatePlayback(0.25, (ev) => received.push(ev));
+      if (!res || res.done) break;
+    }
+
+    expect(received.map((e) => e.type)).toEqual(['shot', 'hitmarker', 'shatter']);
+  });
 });

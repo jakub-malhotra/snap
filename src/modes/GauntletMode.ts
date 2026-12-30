@@ -32,7 +32,7 @@ export const GAUNTLET_SPAWN_GRACE_SEC = 1.8;
 function yawToward(from: Vec3Like, to: Vec3Like): number {
   const dx = to.x - from.x;
   const dz = to.z - from.z;
-  return Math.atan2(-dx, -dz);
+  return Math.atan2(dx, dz);
 }
 
 /**

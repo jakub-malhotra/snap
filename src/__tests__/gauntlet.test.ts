@@ -1,5 +1,6 @@
 import * as THREE from 'three';
 import { describe, expect, it, vi } from 'vitest';
+import { parseStoredRecords } from '../engine/Engine';
 import { raycastWorld } from '../engine/Physics';
 import {
   DIFFICULTY_CONFIGS,
@@ -553,5 +554,55 @@ describe('Gauntlet Rebalance & Enemy Fixes', () => {
 
     expect(uniqueBoxLayouts.size).toBeGreaterThanOrEqual(4);
     expect(uniqueRampLayouts.size).toBeGreaterThanOrEqual(2);
+  });
+
+  it('orients spawned Gauntlet enemies +Z forward toward the arena center', () => {
+    const arena = generateGauntletArena(createStubPalette(), 2026);
+    expect(arena.enemySpawns.length).toBeGreaterThan(0);
+    for (const sp of arena.enemySpawns) {
+      const toCx = -sp.position.x;
+      const toCz = -sp.position.z;
+      const len = Math.hypot(toCx, toCz) || 1;
+      const fx = Math.sin(sp.yaw);
+      const fz = Math.cos(sp.yaw);
+      const dot = (fx * toCx + fz * toCz) / len;
+      expect(dot).toBeGreaterThan(0.99);
+    }
+  });
+
+  it('migrates legacy pre-tier personal bests into standard and safely rejects corrupt storage', () => {
+    const migrated = parseStoredRecords(
+      JSON.stringify({
+        killhouseBestSec: 21.45,
+        killhouseBestSeed: 1337,
+        gauntletBestWave: 7,
+        gauntletBestKills: 52,
+      }),
+    );
+    expect(migrated.killhouseByDifficulty?.standard).toEqual({ sec: 21.45, seed: 1337 });
+    expect(migrated.gauntletByDifficulty?.standard).toEqual({ wave: 7, kills: 52, seed: null });
+
+    // Existing per-tier standard record must NOT be overwritten by legacy values
+    const preserved = parseStoredRecords(
+      JSON.stringify({
+        killhouseBestSec: 25.0,
+        killhouseBestSeed: 1337,
+        gauntletBestWave: 5,
+        gauntletBestKills: 30,
+        killhouseByDifficulty: { standard: { sec: 19.2, seed: 1531 } },
+        gauntletByDifficulty: { standard: { wave: 9, kills: 71, seed: 2026 } },
+      }),
+    );
+    expect(preserved.killhouseByDifficulty?.standard).toEqual({ sec: 19.2, seed: 1531 });
+    expect(preserved.gauntletByDifficulty?.standard).toEqual({ wave: 9, kills: 71, seed: 2026 });
+
+    // Corrupt / null / array / non-object JSON falls back cleanly
+    for (const bad of [null, '', '{broken', 'null', '[]', '42', '"str"']) {
+      const res = parseStoredRecords(bad);
+      expect(res.killhouseBestSec).toBeNull();
+      expect(res.gauntletBestWave).toBe(0);
+      expect(res.killhouseByDifficulty).toEqual({});
+      expect(res.gauntletByDifficulty).toEqual({});
+    }
   });
 });
