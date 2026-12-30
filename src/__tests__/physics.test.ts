@@ -1,13 +1,23 @@
+import * as THREE from 'three';
 import { describe, expect, it } from 'vitest';
 import {
   PLAYER_RADIUS,
   STEP_HEIGHT,
   checkJumpPads,
+  circleIntersectsOBBXZ,
   getRampHeight,
   raycastWorld,
   resolvePlayerMovement,
 } from '../engine/Physics';
-import type { ColliderBox, ColliderRamp, JumpPad } from '../engine/types';
+import type {
+  ColliderBox,
+  ColliderOBB,
+  ColliderRamp,
+  IParticleSystem,
+  JumpPad,
+  MaterialPalette,
+} from '../engine/types';
+import { EnemyManager } from '../entities/EnemyManager';
 
 describe('Physics', () => {
   const floor: ColliderBox = {
@@ -486,6 +496,305 @@ describe('Physics', () => {
 
       // Should NOT snap up onto rampY = 0.5 because 0.5 + 1.8 = 2.3 > ceiling.minY (1.9)
       expect(pos.y).toBeLessThan(0.45);
+    });
+  });
+
+  describe('resolvePlayerMovement - capsule/cylinder vs ColliderOBB', () => {
+    const yaw30 = Math.PI / 6;
+    const cos30 = Math.cos(yaw30);
+    const sin30 = Math.sin(yaw30);
+    const toWorld = (lx: number, lz: number) => ({
+      x: lx * cos30 + lz * sin30,
+      z: -lx * sin30 + lz * cos30,
+    });
+    const toLocal = (wx: number, wz: number) => ({
+      x: wx * cos30 - wz * sin30,
+      z: wx * sin30 + wz * cos30,
+    });
+
+    it('pushes player out along exact rotated normal and preserves tangential velocity', () => {
+      const obb: ColliderOBB = {
+        x: 0,
+        z: 0,
+        minY: 0,
+        maxY: 3.0,
+        halfW: 3.0,
+        halfD: 0.4,
+        yaw: yaw30,
+        tag: 'concrete',
+      };
+      // Place player slightly inside the +Z local face (dist 0.2 -> penetrates by radius - 0.2 = 0.18)
+      const startW = toWorld(0.4, obb.halfD + 0.2);
+      const pos = { x: startW.x, y: 0, z: startW.z };
+      const velW = toWorld(6.0, -5.0);
+      const vel = { x: velW.x, y: 0, z: velW.z };
+
+      const res = resolvePlayerMovement(pos, vel, PLAYER_RADIUS, 1.8, [floor], [], undefined, undefined, [obb]);
+
+      expect(res.grounded).toBe(true);
+      const endL = toLocal(pos.x, pos.z);
+      expect(endL.x).toBeCloseTo(0.4, 4);
+      expect(endL.z).toBeCloseTo(obb.halfD + PLAYER_RADIUS, 4);
+
+      const endVelL = toLocal(vel.x, vel.z);
+      expect(endVelL.x).toBeCloseTo(6.0, 4);
+      expect(endVelL.z).toBeCloseTo(0, 4);
+    });
+
+    it('leaves zero invisible AABB deadzone at the rotated OBB world-AABB corner', () => {
+      const obb: ColliderOBB = {
+        x: 0,
+        z: 0,
+        minY: 0,
+        maxY: 3.0,
+        halfW: 3.0,
+        halfD: 0.4,
+        yaw: yaw30,
+      };
+      // World-AABB corner is well inside (halfW*cos+halfD*sin, halfW*sin+halfD*cos) = (2.80, 1.85)
+      // At (2.4, 1.5), local coords are (1.33, 2.50) which is > 2m away from the wall
+      const pos = { x: 2.4, y: 0, z: 1.5 };
+      const vel = { x: 3, y: 0, z: -2 };
+      expect(circleIntersectsOBBXZ(pos.x, pos.z, PLAYER_RADIUS, obb)).toBe(false);
+
+      resolvePlayerMovement(pos, vel, PLAYER_RADIUS, 1.8, [floor], [], undefined, undefined, [obb]);
+
+      expect(pos.x).toBeCloseTo(2.4, 5);
+      expect(pos.z).toBeCloseTo(1.5, 5);
+      expect(vel.x).toBeCloseTo(3, 5);
+      expect(vel.z).toBeCloseTo(-2, 5);
+    });
+
+    it('pushes out along shallowest local axis when player center is embedded inside an OBB', () => {
+      const obb: ColliderOBB = {
+        x: 2,
+        z: -4,
+        minY: 0,
+        maxY: 3.0,
+        halfW: 2.0,
+        halfD: 0.6,
+        yaw: yaw30,
+      };
+      const offsetW = toWorld(0.1, -0.35);
+      const pos = { x: obb.x + offsetW.x, y: 0, z: obb.z + offsetW.z };
+      const vel = { x: 0, y: 0, z: 0 };
+
+      resolvePlayerMovement(pos, vel, PLAYER_RADIUS, 1.8, [floor], [], undefined, undefined, [obb]);
+
+      const endL = toLocal(pos.x - obb.x, pos.z - obb.z);
+      expect(endL.x).toBeCloseTo(0.1, 4);
+      expect(endL.z).toBeCloseTo(-obb.halfD - PLAYER_RADIUS, 4);
+    });
+
+    it('handles STEP_HEIGHT step-up, tall blocking, and overhead headroom rejection on rotated OBBs', () => {
+      const curb: ColliderOBB = {
+        x: 0,
+        z: 0,
+        minY: 0,
+        maxY: STEP_HEIGHT,
+        halfW: 2.0,
+        halfD: 0.6,
+        yaw: yaw30,
+      };
+      const pStart = toWorld(0, curb.halfD + 0.2);
+      const stepPos = { x: pStart.x, y: 0, z: pStart.z };
+      const stepVel = { x: 0, y: 0, z: 0 };
+      const stepRes = resolvePlayerMovement(stepPos, stepVel, PLAYER_RADIUS, 1.8, [floor], [], undefined, undefined, [curb]);
+      expect(stepRes.grounded).toBe(true);
+      expect(stepPos.y).toBeCloseTo(STEP_HEIGHT, 4);
+
+      const tall: ColliderOBB = { ...curb, maxY: STEP_HEIGHT + 0.1 };
+      const blockPos = { x: pStart.x, y: 0, z: pStart.z };
+      const blockVel = { x: 0, y: 0, z: 0 };
+      resolvePlayerMovement(blockPos, blockVel, PLAYER_RADIUS, 1.8, [floor], [], undefined, undefined, [tall]);
+      expect(blockPos.y).toBeCloseTo(0, 4);
+      expect(toLocal(blockPos.x, blockPos.z).z).toBeCloseTo(tall.halfD + PLAYER_RADIUS, 4);
+
+      const lowBeam: ColliderOBB = {
+        x: 0,
+        z: 0,
+        minY: 1.9,
+        maxY: 3.0,
+        halfW: 2.0,
+        halfD: 1.5,
+        yaw: yaw30,
+      };
+      const roofPos = { x: pStart.x, y: 0, z: pStart.z };
+      const roofVel = { x: 0, y: 0, z: 0 };
+      resolvePlayerMovement(roofPos, roofVel, PLAYER_RADIUS, 1.8, [floor], [], undefined, undefined, [curb, lowBeam]);
+      expect(roofPos.y).toBeCloseTo(0, 4);
+      expect(toLocal(roofPos.x, roofPos.z).z).toBeCloseTo(curb.halfD + PLAYER_RADIUS, 4);
+    });
+  });
+
+  describe('raycastWorld - analytical ColliderOBB intersection and occlusion', () => {
+    const yaw45 = Math.PI / 4;
+    const cos45 = Math.cos(yaw45);
+    const sin45 = Math.sin(yaw45);
+    const obb45: ColliderOBB = {
+      x: 0,
+      z: -6,
+      minY: 0,
+      maxY: 3.0,
+      halfW: 3.0,
+      halfD: 0.5,
+      yaw: yaw45,
+    };
+
+    it('hits rotated 30° and 45° OBB faces with exact distance, point, and rotated outward normal', () => {
+      // Shoot straight along local -Z normal toward the +Z face of obb45
+      const localNormalW = { x: sin45, z: cos45 };
+      const origin = {
+        x: obb45.x + localNormalW.x * 5.0,
+        y: 1.5,
+        z: obb45.z + localNormalW.z * 5.0,
+      };
+      const dir = { x: -localNormalW.x, y: 0, z: -localNormalW.z };
+
+      const hit = raycastWorld(origin, dir, 20, [], [], undefined, [obb45]);
+      expect(hit.hit).toBe(true);
+      expect(hit.distance).toBeCloseTo(4.5, 4);
+      expect(hit.point.x).toBeCloseTo(obb45.x + localNormalW.x * 0.5, 4);
+      expect(hit.point.z).toBeCloseTo(obb45.z + localNormalW.z * 0.5, 4);
+      expect(hit.normal.x).toBeCloseTo(localNormalW.x, 4);
+      expect(hit.normal.y).toBeCloseTo(0, 4);
+      expect(hit.normal.z).toBeCloseTo(localNormalW.z, 4);
+
+      // 30° wall perpendicular hit check
+      const yaw30 = Math.PI / 6;
+      const n30x = Math.sin(yaw30);
+      const n30z = Math.cos(yaw30);
+      const obb30: ColliderOBB = { x: 2, z: -5, minY: 0, maxY: 3, halfW: 2.5, halfD: 0.4, yaw: yaw30 };
+      const h30 = raycastWorld(
+        { x: 2 + n30x * 4, y: 1.2, z: -5 + n30z * 4 },
+        { x: -n30x, y: 0, z: -n30z },
+        20,
+        [],
+        [],
+        undefined,
+        [obb30],
+      );
+      expect(h30.hit).toBe(true);
+      expect(h30.distance).toBeCloseTo(3.6, 4);
+      expect(h30.normal.x).toBeCloseTo(n30x, 4);
+      expect(h30.normal.z).toBeCloseTo(n30z, 4);
+    });
+
+    it('misses cleanly through the empty corner of the rotated OBB world AABB', () => {
+      // Corner inside AABB of obb45 at x = 2.0, z = -4.2 (far from rotated thin slab)
+      const hit = raycastWorld({ x: 2.0, y: 1.5, z: -1.0 }, { x: 0, y: 0, z: -1 }, 3.4, [], [], undefined, [obb45]);
+      expect(hit.hit).toBe(false);
+
+      // Even a full-length ray through the far +x,+z corner of obb45's AABB misses
+      const cornerMiss = raycastWorld({ x: 2.3, y: 1.5, z: -3.6 }, { x: 0, y: 1, z: 0 }, 10, [], [], undefined, [obb45]);
+      expect(cornerMiss.hit).toBe(false);
+    });
+
+    it('occludes mutually between ColliderOBB and ColliderBox', () => {
+      const farBox: ColliderBox = { minX: -5, minY: 0, minZ: -12, maxX: 5, maxY: 4, maxZ: -11 };
+      const nearHit = raycastWorld({ x: 0, y: 1.5, z: 0 }, { x: 0, y: 0, z: -1 }, 30, [farBox], [], undefined, [obb45]);
+      expect(nearHit.hit).toBe(true);
+      expect(nearHit.distance).toBeLessThan(11);
+      expect(nearHit.normal.x).toBeCloseTo(sin45, 4);
+      expect(nearHit.normal.z).toBeCloseTo(cos45, 4);
+
+      const nearBox: ColliderBox = { minX: -5, minY: 0, minZ: -2.5, maxX: 5, maxY: 4, maxZ: -2.0 };
+      const boxFirst = raycastWorld({ x: 0, y: 1.5, z: 0 }, { x: 0, y: 0, z: -1 }, 30, [nearBox], [], undefined, [obb45]);
+      expect(boxFirst.hit).toBe(true);
+      expect(boxFirst.distance).toBeCloseTo(2.0, 4);
+      expect(boxFirst.normal).toEqual({ x: 0, y: 0, z: 1 });
+    });
+
+    it('returns immediate distance-0 hit for inside-origin rays and skips outward/tangent boundary rays', () => {
+      const insideHit = raycastWorld({ x: obb45.x, y: 1.5, z: obb45.z }, { x: 0, y: 0, z: -1 }, 20, [], [], undefined, [obb45]);
+      expect(insideHit.hit).toBe(true);
+      expect(insideHit.distance).toBe(0);
+      expect(insideHit.point).toEqual({ x: obb45.x, y: 1.5, z: obb45.z });
+      expect(insideHit.normal).toEqual({ x: 0, y: 0, z: 1 });
+
+      // Face-outward boundary ray must NOT trigger distance-0 hit
+      const faceX = obb45.x + sin45 * obb45.halfD;
+      const faceZ = obb45.z + cos45 * obb45.halfD;
+      const outwardHit = raycastWorld({ x: faceX, y: 1.5, z: faceZ }, { x: sin45, y: 0, z: cos45 }, 20, [], [], undefined, [obb45]);
+      expect(outwardHit.hit).toBe(false);
+
+      // Face-tangent boundary ray along local +X axis must NOT trigger distance-0 hit
+      const tangentHit = raycastWorld({ x: faceX, y: 1.5, z: faceZ }, { x: cos45, y: 0, z: -sin45 }, 20, [], [], undefined, [obb45]);
+      expect(tangentHit.hit).toBe(false);
+    });
+  });
+
+  describe('EnemyManager - ColliderOBB LOS and movement collision', () => {
+    it('blocks enemy line of sight and movement across a rotated ColliderOBB', () => {
+      const palette: MaterialPalette = {
+        concrete: new THREE.MeshStandardMaterial(),
+        floor: new THREE.MeshStandardMaterial(),
+        slate: new THREE.MeshStandardMaterial(),
+        ochre: new THREE.MeshStandardMaterial(),
+        jumpPad: new THREE.ShaderMaterial(),
+        enemyBody: new THREE.MeshStandardMaterial(),
+        enemyHead: new THREE.MeshStandardMaterial(),
+        enemyGlint: new THREE.MeshBasicMaterial(),
+        skyMaterial: new THREE.ShaderMaterial(),
+        update: () => {},
+        dispose: () => {},
+      };
+      const particles: IParticleSystem = {
+        spawnShatter: () => {},
+        spawnWallImpact: () => {},
+        spawnTracer: () => {},
+        update: () => {},
+        reset: () => {},
+        dispose: () => {},
+      };
+      const obb: ColliderOBB = {
+        x: 0,
+        z: 0,
+        minY: 0,
+        maxY: 3.0,
+        halfW: 3.5,
+        halfD: 0.4,
+        yaw: Math.PI / 6,
+      };
+      const em = new EnemyManager(palette, particles);
+      em.spawn({ position: { x: 0, y: 0, z: -3 }, yaw: 0, archetype: 'rusher' });
+
+      let telegraphs = 0;
+      const ctx = {
+        playerPos: { x: 0, y: 0, z: 3 },
+        playerEye: { x: 0, y: 1.65, z: 3 },
+        playerYaw: 0,
+        difficulty: 'standard' as const,
+        boxes: [floor],
+        ramps: [] as ColliderRamp[],
+        obbs: [obb],
+        raycastWorld: (
+          o: { x: number; y: number; z: number },
+          d: { x: number; y: number; z: number },
+          maxDist: number,
+          out?: ReturnType<typeof raycastWorld>,
+        ) => raycastWorld(o, d, maxDist, [floor], [], out, [obb]),
+        onTelegraph: () => {
+          telegraphs += 1;
+        },
+      };
+
+      for (let i = 0; i < 40; i++) {
+        em.update(0.05, ctx);
+      }
+
+      // LOS stayed blocked by the rotated OBB, so enemy never telegraphed
+      expect(telegraphs).toBe(0);
+
+      // Even if alerted directly, enemy cannot walk through the rotated OBB
+      em.damageEnemy(1, 1, 'lower_body', { x: 0, y: 0.5, z: -3 }, { x: 0, y: 0, z: -1 });
+      for (let i = 0; i < 40; i++) {
+        em.update(0.05, ctx);
+      }
+      const snap = em.getSnapshots()[0];
+      expect(snap.z).toBeLessThan(0);
+      expect(circleIntersectsOBBXZ(snap.x, snap.z, 0.34, obb)).toBe(false);
+      em.dispose();
     });
   });
 });

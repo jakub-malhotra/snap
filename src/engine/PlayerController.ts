@@ -2,12 +2,14 @@ import type { InputManager } from './InputManager';
 import {
   PLAYER_RADIUS,
   checkJumpPads,
+  circleIntersectsOBBXZ,
   raycastWorld,
   resolvePlayerMovement,
   type MoveResult,
 } from './Physics';
 import type {
   ColliderBox,
+  ColliderOBB,
   ColliderRamp,
   GameMode,
   HitResult,
@@ -25,6 +27,7 @@ export interface PlayerCameraBasis {
 export interface PlayerLevelColliders {
   boxes: readonly ColliderBox[];
   ramps: readonly ColliderRamp[];
+  obbs?: readonly ColliderOBB[];
   jumpPads: readonly JumpPad[];
 }
 
@@ -381,7 +384,7 @@ export class PlayerController {
       this.crouched = true;
     } else if (this.crouched) {
       // Check if player has headroom to stand back up
-      if (this.canStand(level.boxes)) {
+      if (this.canStand(level.boxes, level.obbs)) {
         this.crouched = false;
       }
     }
@@ -510,6 +513,7 @@ export class PlayerController {
       level.ramps,
       this.scratchMoveResult,
       this.scratchRampSlope,
+      level.obbs,
     );
     this.grounded = moveRes.grounded;
 
@@ -601,7 +605,7 @@ export class PlayerController {
     this.fovOffset = damp(this.fovOffset, targetFovOffset, 9, dt);
   }
 
-  private canStand(boxes: readonly ColliderBox[]): boolean {
+  private canStand(boxes: readonly ColliderBox[], obbs?: readonly ColliderOBB[]): boolean {
     const standTop = this.pos.y + this.profile.standHeight;
     const checkMin = this.pos.y + this.profile.crouchHeight * 0.5;
     const r = PLAYER_RADIUS * 0.85;
@@ -614,6 +618,15 @@ export class PlayerController {
       const dz = this.pos.z - cz;
       if (dx * dx + dz * dz < r * r) {
         return false;
+      }
+    }
+    if (obbs) {
+      for (let i = 0; i < obbs.length; i++) {
+        const o = obbs[i];
+        if (o.maxY <= checkMin || o.minY >= standTop) continue;
+        if (circleIntersectsOBBXZ(this.pos.x, this.pos.z, r, o)) {
+          return false;
+        }
       }
     }
     return true;
@@ -685,6 +698,7 @@ export class PlayerController {
       level.boxes,
       level.ramps,
       this.scratchLeanHit,
+      level.obbs,
     );
 
     let actualDist = Math.abs(desiredOffset);

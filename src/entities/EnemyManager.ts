@@ -3,6 +3,7 @@ import { resolvePlayerMovement, type MoveResult } from '../engine/Physics';
 import {
   DIFFICULTY_CONFIGS,
   type ColliderBox,
+  type ColliderOBB,
   type ColliderRamp,
   type DifficultyTier,
   type EnemyArchetype,
@@ -120,6 +121,7 @@ export interface EnemyUpdateContext {
   difficulty?: DifficultyTier;
   boxes: ColliderBox[];
   ramps: ColliderRamp[];
+  obbs?: readonly ColliderOBB[];
   raycastWorld: WorldRaycastFn;
   waveNumber?: number;
   onTelegraph?: (pan: number) => void;
@@ -1039,6 +1041,7 @@ export class EnemyManager {
         ctx.ramps,
         this.scratchMoveRes,
         this.scratchSlope,
+        ctx.obbs,
       );
 
       // Headless unit-test fallback when no floor box is supplied

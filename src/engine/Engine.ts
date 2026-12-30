@@ -890,8 +890,9 @@ export class Engine {
           : diff.maxAttackersKillhouse,
       boxes: level.boxes,
       ramps: level.ramps,
+      obbs: level.obbs,
       raycastWorld: (o, d, maxDist, out) =>
-        raycastWorld(o, d, maxDist, level.boxes, level.ramps, out ?? this.scratchWorldHit),
+        raycastWorld(o, d, maxDist, level.boxes, level.ramps, out ?? this.scratchWorldHit, level.obbs),
       waveNumber: this.mode === 'gauntlet' ? this.waveDirector.wave : 1,
       onTelegraph: (pan) => {
         this.audio.playEnemyTelegraph(pan);
@@ -1011,6 +1012,7 @@ export class Engine {
       level.boxes,
       level.ramps,
       this.scratchWorldHit,
+      level.obbs,
     );
     const enemyHit = this.enemyManager.raycastEnemies(
       eye,
@@ -1176,7 +1178,7 @@ export class Engine {
       f.enemies,
       level
         ? (o, d, maxDist, out) =>
-            raycastWorld(o, d, maxDist, level.boxes, level.ramps, out ?? this.scratchWorldHit)
+            raycastWorld(o, d, maxDist, level.boxes, level.ramps, out ?? this.scratchWorldHit, level.obbs)
         : undefined,
       this.scratchEye,
     );

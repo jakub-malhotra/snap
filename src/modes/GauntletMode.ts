@@ -464,6 +464,7 @@ export function generateGauntletArena(palette: MaterialPalette, seed = 2026): Le
     group,
     boxes,
     ramps,
+    obbs: [],
     jumpPads,
     playerSpawn,
     enemySpawns: validatedSpawns,

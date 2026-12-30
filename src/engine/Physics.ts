@@ -1,9 +1,10 @@
-import type { ColliderBox, ColliderRamp, HitResult, JumpPad, Vec3Like } from './types';
+import type { ColliderBox, ColliderOBB, ColliderRamp, HitResult, JumpPad, Vec3Like } from './types';
 
 export const PLAYER_RADIUS = 0.38;
 export const STEP_HEIGHT = 0.32;
 
 const EPS = 1e-6;
+const EMPTY_OBBS: readonly ColliderOBB[] = [];
 
 export interface MoveResult {
   grounded: boolean;
@@ -104,6 +105,30 @@ function circleIntersectsBoxXZ(
   return dx * dx + dz * dz < radius * radius;
 }
 
+/**
+ * Checks whether a horizontal circle at world (x, z) overlaps a yaw-rotated OBB footprint.
+ * Uses right-handed Y-rotation matching Three.js `mesh.rotation.y = obb.yaw`.
+ */
+export function circleIntersectsOBBXZ(
+  x: number,
+  z: number,
+  radius: number,
+  obb: ColliderOBB,
+): boolean {
+  const cosY = Math.cos(obb.yaw);
+  const sinY = Math.sin(obb.yaw);
+  const rx = x - obb.x;
+  const rz = z - obb.z;
+  // World -> OBB local (-yaw)
+  const lx = rx * cosY - rz * sinY;
+  const lz = rx * sinY + rz * cosY;
+  const cx = lx < -obb.halfW ? -obb.halfW : lx > obb.halfW ? obb.halfW : lx;
+  const cz = lz < -obb.halfD ? -obb.halfD : lz > obb.halfD ? obb.halfD : lz;
+  const dx = lx - cx;
+  const dz = lz - cz;
+  return dx * dx + dz * dz < radius * radius;
+}
+
 function hasCeilingClearance(
   x: number,
   z: number,
@@ -111,6 +136,7 @@ function hasCeilingClearance(
   topY: number,
   radius: number,
   boxes: readonly ColliderBox[],
+  obbs: readonly ColliderOBB[],
   landingMaxY?: number,
 ): boolean {
   const r = radius * 0.92;
@@ -122,6 +148,16 @@ function hasCeilingClearance(
       continue;
     }
     if (circleIntersectsBoxXZ(x, z, r, b)) {
+      return false;
+    }
+  }
+  for (let i = 0; i < obbs.length; i++) {
+    const o = obbs[i];
+    if (o.maxY <= bottomY + 0.01 || o.minY >= topY - 0.01) continue;
+    if (landingMaxY !== undefined && o.maxY <= landingMaxY + 0.02 && o.maxY <= bottomY + 0.18) {
+      continue;
+    }
+    if (circleIntersectsOBBXZ(x, z, r, o)) {
       return false;
     }
   }
@@ -156,6 +192,7 @@ export function resolvePlayerMovement(
   ramps: readonly ColliderRamp[],
   out?: MoveResult,
   slopeOut?: Vec3Like,
+  obbs: readonly ColliderOBB[] = EMPTY_OBBS,
 ): MoveResult {
   let grounded = false;
   let hitCeiling = false;
@@ -198,6 +235,41 @@ export function resolvePlayerMovement(
     }
   }
 
+  // Pass 1b: Pre-resolve vertical floor/ceiling vs yaw-rotated OBBs
+  for (let i = 0; i < obbs.length; i++) {
+    const o = obbs[i];
+    const cosY = Math.cos(o.yaw);
+    const sinY = Math.sin(o.yaw);
+    const rx = pos.x - o.x;
+    const rz = pos.z - o.z;
+    const lx = rx * cosY - rz * sinY;
+    const lz = rx * sinY + rz * cosY;
+    const insideXZ =
+      Math.abs(lx) <= o.halfW + radius * 0.5 && Math.abs(lz) <= o.halfD + radius * 0.5;
+    if (!insideXZ) continue;
+
+    if (
+      vel.y <= 0 &&
+      pos.y < o.maxY &&
+      pos.y + height * 0.5 >= o.maxY &&
+      Math.abs(lx) <= o.halfW &&
+      Math.abs(lz) <= o.halfD
+    ) {
+      pos.y = o.maxY;
+      vel.y = 0;
+      grounded = true;
+    } else if (
+      vel.y > 0 &&
+      pos.y + height > o.minY &&
+      pos.y < o.minY &&
+      pos.y + height - o.minY <= height * 0.5
+    ) {
+      pos.y = o.minY - height;
+      vel.y = 0;
+      hitCeiling = true;
+    }
+  }
+
   // Pass 2: Horizontal sliding collision vs AABBs with step-up clearance
   for (let iter = 0; iter < 2; iter++) {
     for (let i = 0; i < boxes.length; i++) {
@@ -219,7 +291,7 @@ export function resolvePlayerMovement(
       // Check step-up clearance for low obstacles/curbs
       const stepDelta = b.maxY - pos.y;
       if (stepDelta > 0 && stepDelta <= STEP_HEIGHT && vel.y <= 1.0) {
-        if (hasCeilingClearance(pos.x, pos.z, b.maxY, b.maxY + height, radius, boxes)) {
+        if (hasCeilingClearance(pos.x, pos.z, b.maxY, b.maxY + height, radius, boxes, obbs)) {
           pos.y = b.maxY;
           if (vel.y < 0) vel.y = 0;
           grounded = true;
@@ -264,6 +336,88 @@ export function resolvePlayerMovement(
       pos.z += nz * pen;
 
       // Remove velocity component pushing into the wall to preserve smooth sliding
+      const vn = vel.x * nx + vel.z * nz;
+      if (vn < 0) {
+        vel.x -= vn * nx;
+        vel.z -= vn * nz;
+      }
+    }
+
+    // Horizontal sliding collision vs yaw-rotated OBBs (exact local-space push-out)
+    for (let i = 0; i < obbs.length; i++) {
+      const o = obbs[i];
+      if (pos.y + height <= o.minY + 0.005 || pos.y >= o.maxY - 0.005) {
+        continue;
+      }
+
+      const cosY = Math.cos(o.yaw);
+      const sinY = Math.sin(o.yaw);
+      const rx = pos.x - o.x;
+      const rz = pos.z - o.z;
+      // World -> OBB local (-yaw)
+      const lx = rx * cosY - rz * sinY;
+      const lz = rx * sinY + rz * cosY;
+
+      const clx = lx < -o.halfW ? -o.halfW : lx > o.halfW ? o.halfW : lx;
+      const clz = lz < -o.halfD ? -o.halfD : lz > o.halfD ? o.halfD : lz;
+      const dlx = lx - clx;
+      const dlz = lz - clz;
+      const distSq = dlx * dlx + dlz * dlz;
+
+      if (distSq >= radius * radius) {
+        continue;
+      }
+
+      // Check step-up clearance for low angled obstacles/curbs
+      const stepDelta = o.maxY - pos.y;
+      if (stepDelta > 0 && stepDelta <= STEP_HEIGHT && vel.y <= 1.0) {
+        if (hasCeilingClearance(pos.x, pos.z, o.maxY, o.maxY + height, radius, boxes, obbs)) {
+          pos.y = o.maxY;
+          if (vel.y < 0) vel.y = 0;
+          grounded = true;
+          continue;
+        }
+      }
+
+      let lnx = 0;
+      let lnz = 0;
+      let pen = 0;
+
+      if (distSq > 1e-10) {
+        const dist = Math.sqrt(distSq);
+        lnx = dlx / dist;
+        lnz = dlz / dist;
+        pen = radius - dist;
+      } else {
+        // Player center is embedded inside the OBB footprint; push along shallowest local axis
+        const penMinX = lx + o.halfW;
+        const penMaxX = o.halfW - lx;
+        const penMinZ = lz + o.halfD;
+        const penMaxZ = o.halfD - lz;
+        const minPen = Math.min(penMinX, penMaxX, penMinZ, penMaxZ);
+
+        if (minPen === penMinX) {
+          lnx = -1;
+          pen = penMinX + radius;
+        } else if (minPen === penMaxX) {
+          lnx = 1;
+          pen = penMaxX + radius;
+        } else if (minPen === penMinZ) {
+          lnz = -1;
+          pen = penMinZ + radius;
+        } else {
+          lnz = 1;
+          pen = penMaxZ + radius;
+        }
+      }
+
+      // OBB local -> World (+yaw)
+      const nx = lnx * cosY + lnz * sinY;
+      const nz = -lnx * sinY + lnz * cosY;
+
+      pos.x += nx * pen;
+      pos.z += nz * pen;
+
       const vn = vel.x * nx + vel.z * nz;
       if (vn < 0) {
         vel.x -= vn * nx;
@@ -379,6 +533,33 @@ export function resolvePlayerMovement(
     }
   }
 
+  // Pass 3b: Floor and ceiling clamping vs yaw-rotated OBBs
+  for (let i = 0; i < obbs.length; i++) {
+    const o = obbs[i];
+    if (!circleIntersectsOBBXZ(pos.x, pos.z, footRadius, o)) {
+      continue;
+    }
+
+    if (vel.y <= 0 && pos.y >= o.maxY - STEP_HEIGHT - 0.12 && pos.y <= o.maxY + 0.05) {
+      if (pos.y < o.maxY) {
+        pos.y = o.maxY;
+      }
+      vel.y = 0;
+      grounded = true;
+    }
+
+    if (
+      vel.y >= 0 &&
+      pos.y + height > o.minY &&
+      pos.y < o.minY &&
+      pos.y + height - o.minY <= height * 0.45
+    ) {
+      pos.y = o.minY - height;
+      vel.y = 0;
+      hitCeiling = true;
+    }
+  }
+
   // Pass 4: Smooth ramp elevation & slope sticking/sliding detection
   let bestRampY = -Infinity;
   let bestRamp: ColliderRamp | null = null;
@@ -397,7 +578,7 @@ export function resolvePlayerMovement(
       vel.y < -0.1 && pos.y < rampY && pos.y >= ramp.lowY - 0.2 && delta <= height * 0.55;
 
     if ((canStepUp || landingDown) && rampY > bestRampY) {
-      if (hasCeilingClearance(pos.x, pos.z, rampY, rampY + height, radius, boxes, ramp.highY)) {
+      if (hasCeilingClearance(pos.x, pos.z, rampY, rampY + height, radius, boxes, obbs, ramp.highY)) {
         bestRampY = rampY;
         bestRamp = ramp;
       }
@@ -458,6 +639,7 @@ export function raycastWorld(
   boxes: readonly ColliderBox[],
   ramps: readonly ColliderRamp[],
   out?: HitResult,
+  obbs: readonly ColliderOBB[] = EMPTY_OBBS,
 ): HitResult {
   const ox = origin.x;
   const oy = origin.y;
@@ -626,6 +808,122 @@ export function raycastWorld(
       hnx = nx;
       hny = ny;
       hnz = nz;
+    }
+  }
+
+  // Ray vs yaw-rotated OBBs (transform ray into local -yaw space, run exact slab test)
+  for (let i = 0; i < obbs.length; i++) {
+    const o = obbs[i];
+    const cosY = Math.cos(o.yaw);
+    const sinY = Math.sin(o.yaw);
+    const rx = ox - o.x;
+    const rz = oz - o.z;
+    const lox = rx * cosY - rz * sinY;
+    const loz = rx * sinY + rz * cosY;
+    const ldx = dx * cosY - dz * sinY;
+    const ldz = dx * sinY + dz * cosY;
+
+    let tMin = 0;
+    let tMax = bestDist;
+    let lnx = 0;
+    let lny = 0;
+    let lnz = 0;
+
+    // Local X slab [-halfW, halfW]
+    if (Math.abs(ldx) <= EPS) {
+      if (lox < -o.halfW || lox > o.halfW) continue;
+    } else {
+      const linvX = 1 / ldx;
+      let t1 = (-o.halfW - lox) * linvX;
+      let t2 = (o.halfW - lox) * linvX;
+      let s = -1;
+      if (t1 > t2) {
+        const tmp = t1;
+        t1 = t2;
+        t2 = tmp;
+        s = 1;
+      }
+      if (t1 > tMin) {
+        tMin = t1;
+        lnx = s;
+        lny = 0;
+        lnz = 0;
+      }
+      if (t2 < tMax) tMax = t2;
+      if (tMin > tMax) continue;
+    }
+
+    // Y slab [minY, maxY]
+    if (Math.abs(dy) <= EPS) {
+      if (oy < o.minY || oy > o.maxY) continue;
+    } else {
+      let t1 = (o.minY - oy) * invY;
+      let t2 = (o.maxY - oy) * invY;
+      let s = -1;
+      if (t1 > t2) {
+        const tmp = t1;
+        t1 = t2;
+        t2 = tmp;
+        s = 1;
+      }
+      if (t1 > tMin) {
+        tMin = t1;
+        lnx = 0;
+        lny = s;
+        lnz = 0;
+      }
+      if (t2 < tMax) tMax = t2;
+      if (tMin > tMax) continue;
+    }
+
+    // Local Z slab [-halfD, halfD]
+    if (Math.abs(ldz) <= EPS) {
+      if (loz < -o.halfD || loz > o.halfD) continue;
+    } else {
+      const linvZ = 1 / ldz;
+      let t1 = (-o.halfD - loz) * linvZ;
+      let t2 = (o.halfD - loz) * linvZ;
+      let s = -1;
+      if (t1 > t2) {
+        const tmp = t1;
+        t1 = t2;
+        t2 = tmp;
+        s = 1;
+      }
+      if (t1 > tMin) {
+        tMin = t1;
+        lnx = 0;
+        lny = 0;
+        lnz = s;
+      }
+      if (t2 < tMax) tMax = t2;
+      if (tMin > tMax) continue;
+    }
+
+    if (tMin === 0 && tMax > EPS) {
+      const eps = Math.min(1e-4, tMax * 0.5);
+      const px = lox + ldx * eps;
+      const py = oy + dy * eps;
+      const pz = loz + ldz * eps;
+      if (
+        px > -o.halfW &&
+        px < o.halfW &&
+        py > o.minY &&
+        py < o.maxY &&
+        pz > -o.halfD &&
+        pz < o.halfD
+      ) {
+        return writeInsideHit();
+      }
+    }
+
+    if (tMin > 0 && tMin < bestDist && (lnx !== 0 || lny !== 0 || lnz !== 0)) {
+      bestDist = tMin;
+      hit = true;
+      // Local -> World (+yaw)
+      hnx = lnx * cosY + lnz * sinY;
+      hny = lny;
+      hnz = -lnx * sinY + lnz * cosY;
     }
   }
 

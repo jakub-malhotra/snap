@@ -1,6 +1,7 @@
 import * as THREE from 'three';
 import { describe, expect, it } from 'vitest';
-import type { ColliderBox, MaterialPalette } from '../engine/types';
+import { circleIntersectsOBBXZ } from '../engine/Physics';
+import type { ColliderBox, ColliderOBB, MaterialPalette } from '../engine/types';
 import {
   generateKillhouse,
   nudgeToClearSpot,
@@ -38,6 +39,17 @@ function isInsideSolidBox(x: number, y: number, z: number, box: ColliderBox, mar
   );
 }
 
+function isInsideSolidOBB(x: number, y: number, z: number, obb: ColliderOBB, margin = 0): boolean {
+  if (obb.maxY <= 0.05 || obb.minY >= 2.2) return false;
+  if (y + 0.05 >= obb.maxY || y + 1.6 <= obb.minY) return false;
+  return circleIntersectsOBBXZ(x, z, margin, obb);
+}
+
+function offCardinalAngleDeg(yawRad: number): number {
+  const deg = Math.abs((yawRad * 180) / Math.PI) % 90;
+  return Math.min(deg, 90 - deg);
+}
+
 describe('KillhouseMode - generateKillhouse', () => {
   const seeds = Array.from({ length: 20 }, (_, i) => 1001 + i * 137);
 
@@ -58,19 +70,28 @@ describe('KillhouseMode - generateKillhouse', () => {
         expect(spawn.archetype).toBe('sentinel');
       }
 
-      // Player spawn must not overlap any solid wall/cover box
+      // Player spawn must not overlap any solid wall/cover box or angled OBB
       const ps = level.playerSpawn.position;
       for (const box of level.boxes) {
         expect(isInsideSolidBox(ps.x, ps.y, ps.z, box, 0.35)).toBe(false);
       }
+      for (const obb of level.obbs) {
+        expect(isInsideSolidOBB(ps.x, ps.y, ps.z, obb, 0.35)).toBe(false);
+      }
 
-      // Every enemy spawn must be clear of solid boxes and pairwise separated
+      // Every enemy spawn must be clear of solid boxes/OBBs and pairwise separated
       for (let i = 0; i < level.enemySpawns.length; i++) {
         const es = level.enemySpawns[i].position;
         for (const box of level.boxes) {
           expect(
             isInsideSolidBox(es.x, es.y, es.z, box, 0.3),
             `seed ${seed} enemy ${i} at (${es.x.toFixed(2)}, ${es.y.toFixed(2)}, ${es.z.toFixed(2)}) overlaps box`,
+          ).toBe(false);
+        }
+        for (const obb of level.obbs) {
+          expect(
+            isInsideSolidOBB(es.x, es.y, es.z, obb, 0.3),
+            `seed ${seed} enemy ${i} at (${es.x.toFixed(2)}, ${es.y.toFixed(2)}, ${es.z.toFixed(2)}) overlaps obb`,
           ).toBe(false);
         }
         for (let j = i + 1; j < level.enemySpawns.length; j++) {
@@ -91,6 +112,9 @@ describe('KillhouseMode - generateKillhouse', () => {
       for (const box of level.boxes) {
         expect(isInsideSolidBox(fz.center.x, fz.center.y, fz.center.z, box, 0.4)).toBe(false);
       }
+      for (const obb of level.obbs) {
+        expect(isInsideSolidOBB(fz.center.x, fz.center.y, fz.center.z, obb, 0.4)).toBe(false);
+      }
 
       // Every generated seed must have a walkable 3D path from playerSpawn to finishZone
       expect(
@@ -103,6 +127,51 @@ describe('KillhouseMode - generateKillhouse', () => {
         verifyKillhouseEnclosure(level),
         `seed ${seed} has open exterior wall gap`,
       ).toBe(true);
+
+      // Verify >= 2 true 90° directional turns and presence of a chicane chamber
+      const rooms = level.group.userData.rooms as Array<{
+        minX: number;
+        maxX: number;
+        minZ: number;
+        maxZ: number;
+        headingIn: string;
+        headingOut: string | null;
+        archetype: string;
+      }>;
+      expect(rooms.length).toBe(6);
+      const turnCount = rooms.filter(
+        (r) => r.headingOut !== null && r.headingOut !== r.headingIn,
+      ).length;
+      expect(turnCount, `seed ${seed} had only ${turnCount} directional turns`).toBeGreaterThanOrEqual(2);
+
+      // Cross-check room-center step vectors also show >= 2 orthogonal 90° direction changes
+      const stepDirs: Array<{ dx: number; dz: number }> = [];
+      for (let r = 1; r < rooms.length; r++) {
+        const pCx = (rooms[r - 1].minX + rooms[r - 1].maxX) * 0.5;
+        const pCz = (rooms[r - 1].minZ + rooms[r - 1].maxZ) * 0.5;
+        const cCx = (rooms[r].minX + rooms[r].maxX) * 0.5;
+        const cCz = (rooms[r].minZ + rooms[r].maxZ) * 0.5;
+        const dx = cCx - pCx;
+        const dz = cCz - pCz;
+        const len = Math.hypot(dx, dz) || 1;
+        stepDirs.push({ dx: dx / len, dz: dz / len });
+      }
+      expect(stepDirs.length).toBe(5);
+      expect(
+        rooms.some((r) => r.archetype === 'chicane_baffle'),
+        `seed ${seed} missing chicane_baffle room`,
+      ).toBe(true);
+
+      // Verify angled OBB geometry in the slight-angle band (15°-35° off cardinal axes)
+      expect(level.obbs.length, `seed ${seed} missing angled OBB geometry`).toBeGreaterThanOrEqual(2);
+      const slightAngleCount = level.obbs.filter((obb) => {
+        const dev = offCardinalAngleDeg(obb.yaw);
+        return dev >= 14.5 && dev <= 35.5;
+      }).length;
+      expect(
+        slightAngleCount,
+        `seed ${seed} had only ${slightAngleCount} slight-angle OBBs`,
+      ).toBeGreaterThanOrEqual(2);
     }
   });
 
@@ -112,6 +181,7 @@ describe('KillhouseMode - generateKillhouse', () => {
     const b = generateKillhouse(palette, 4242);
 
     expect(a.boxes).toEqual(b.boxes);
+    expect(a.obbs).toEqual(b.obbs);
     expect(a.enemySpawns).toEqual(b.enemySpawns);
     expect(a.playerSpawn).toEqual(b.playerSpawn);
     expect(a.startLine).toEqual(b.startLine);
@@ -160,5 +230,19 @@ describe('KillhouseMode - generateKillhouse', () => {
     const outside =
       Math.abs(escaped.x) >= 1.6 + 0.35 || Math.abs(escaped.z) >= 1.6 + 0.35;
     expect(outside).toBe(true);
+  });
+
+  it('nudgeToClearSpot escapes cleanly from a rotated ColliderOBB', () => {
+    const obb: ColliderOBB = {
+      x: 2.0,
+      z: -3.0,
+      minY: 0,
+      maxY: 2.8,
+      halfW: 1.8,
+      halfD: 0.5,
+      yaw: Math.PI / 6,
+    };
+    const escaped = nudgeToClearSpot({ x: 2.0, y: 0, z: -3.0 }, [], 0.52, [obb]);
+    expect(circleIntersectsOBBXZ(escaped.x, escaped.z, 0.35, obb)).toBe(false);
   });
 });

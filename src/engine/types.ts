@@ -178,6 +178,17 @@ export interface ColliderBox {
   tag?: 'concrete' | 'slate' | 'metal' | 'cover';
 }
 
+export interface ColliderOBB {
+  x: number;
+  z: number;
+  minY: number;
+  maxY: number;
+  halfW: number;
+  halfD: number;
+  yaw: number;
+  tag?: 'concrete' | 'slate' | 'metal' | 'cover';
+}
+
 export interface ColliderRamp {
   minX: number;
   maxX: number;
@@ -225,6 +236,7 @@ export interface LevelGeometryData {
   group: THREE.Group;
   boxes: ColliderBox[];
   ramps: ColliderRamp[];
+  obbs: ColliderOBB[];
   jumpPads: JumpPad[];
   playerSpawn: { position: Vec3Like; yaw: number };
   enemySpawns: EnemySpawnPoint[];
